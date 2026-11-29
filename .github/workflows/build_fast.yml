@@ -1,5 +1,7 @@
-name: Build Flutter APK Fast
+name: Build Flutter APK (Fast)
 
+# Pipeline cepat: skip analyze, cache Flutter, target arm64+arm (sup 32/64).
+# Input sama dengan build.yml agar bot tidak perlu ubah logic upload.
 on:
   workflow_dispatch:
     inputs:
@@ -13,117 +15,132 @@ on:
         description: "debug / release"
         required: true
         default: "release"
+      only_analyze:
+        description: "Hanya jalankan analyze (true/false) — di fast selalu diabaikan"
+        required: false
+        default: "false"
 
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 20
     env:
-      GRADLE_OPTS: "-Dorg.gradle.daemon=false -Dorg.gradle.parallel=true -Dorg.gradle.caching=true"
-    steps:
-      - name: Checkout (skrip heal)
-        uses: actions/checkout@v4
-        with:
-          sparse-checkout: .github/scripts
-          sparse-checkout-cone-mode: false
+      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
 
-      - name: Download & extract ZIP
+    steps:
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Download ZIP project
         run: |
-          set -e
-          curl -sSL --retry 3 \
+          echo "=== Downloading ZIP ==="
+          curl -L \
             -H "Authorization: Bearer ${{ secrets.GH_TOKEN }}" \
             -H "Accept: application/octet-stream" \
-            "${{ github.event.inputs.zip_url }}" -o project.zip
-          if ! unzip -tq project.zip > /dev/null 2>&1; then
-            echo "❌ File bukan ZIP valid!"; head -c 600 project.zip; exit 1
-          fi
-          rm -rf project_raw
-          unzip -q project.zip -d project_raw
-          rm -rf project_raw/__MACOSX
-          PUBSPEC=""
-          for f in $(find project_raw -maxdepth 5 -name pubspec.yaml \
-              -not -path '*/.*' -not -path '*/example/*' -not -path '*/build/*' \
-              | awk '{print length, $0}' | sort -n | cut -d' ' -f2-); do
-            if grep -Eq "sdk:[[:space:]]*flutter" "$f"; then PUBSPEC="$f"; break; fi
-            [ -z "$PUBSPEC" ] && FIRST="$f"
-          done
-          [ -z "$PUBSPEC" ] && PUBSPEC="${FIRST:-}"
-          if [ -z "$PUBSPEC" ]; then
-            echo "❌ pubspec.yaml tidak ditemukan di dalam ZIP"
-            find project_raw -maxdepth 3 | head -50
+            "${{ github.event.inputs.zip_url }}" \
+            -o project.zip \
+            -w "\n=== HTTP Status: %{http_code} ===\n"
+
+          ls -lh project.zip
+          file project.zip
+
+      - name: Extract ZIP
+        run: |
+          echo "=== Validating ZIP ==="
+          if ! unzip -t project.zip > /dev/null 2>&1; then
+            echo "❌ File bukan ZIP valid!"
+            head -c 500 project.zip || true
             exit 1
           fi
-          echo "PROJECT_DIR=$GITHUB_WORKSPACE/$(dirname "$PUBSPEC")" >> "$GITHUB_ENV"
-          echo "✅ Project Flutter: $(dirname "$PUBSPEC")"
+          echo "✅ ZIP valid"
+          unzip -q project.zip -d project_raw
 
-      - name: Detect versi Flutter
-        id: detect
-        run: |
-          FV=$(python3 -I .github/scripts/heal_flutter.py detect-flutter "$PROJECT_DIR")
-          echo "Flutter dipilih: '${FV:-stable terbaru}'"
-          echo "flutter=$FV" >> "$GITHUB_OUTPUT"
+          SUB_DIR_COUNT=$(find project_raw -maxdepth 1 -mindepth 1 -type d | wc -l)
+          FILE_COUNT=$(find project_raw -maxdepth 1 -mindepth 1 -type f | wc -l)
 
-      - name: Setup Flutter
-        uses: subosito/flutter-action@v2
-        with:
-          flutter-version: ${{ steps.detect.outputs.flutter }}
-          channel: stable
-          cache: true
-
-      - name: Heal project (android, icon, asset, dll)
-        run: python3 -I .github/scripts/heal_flutter.py heal "$PROJECT_DIR"
-
-      - name: Detect versi Java
-        id: java
-        run: echo "v=$(python3 -I .github/scripts/heal_flutter.py detect-java "$PROJECT_DIR")" >> "$GITHUB_OUTPUT"
+          if [ "$SUB_DIR_COUNT" -eq 1 ] && [ "$FILE_COUNT" -eq 0 ]; then
+            PROJECT_DIR=$(find project_raw -maxdepth 1 -mindepth 1 -type d | head -n 1)
+          else
+            PROJECT_DIR="project_raw"
+          fi
+          echo "PROJECT_DIR=$PROJECT_DIR" >> $GITHUB_ENV
+          echo "Project dir: $PROJECT_DIR"
 
       - name: Setup Java
         uses: actions/setup-java@v4
         with:
-          distribution: temurin
-          java-version: ${{ steps.java.outputs.v }}
+          distribution: "temurin"
+          java-version: "17"
 
-      - name: Heal signing
-        run: python3 -I .github/scripts/heal_flutter.py heal-late "$PROJECT_DIR"
-
-      - name: Cache Gradle
-        uses: actions/cache@v4
+      - name: Setup Flutter
+        uses: subosito/flutter-action@main
         with:
-          path: |
-            ~/.gradle/caches
-            ~/.gradle/wrapper
-          key: gradle-fast-${{ runner.os }}-j${{ steps.java.outputs.v }}-${{ hashFiles('project_raw/**/*.gradle', 'project_raw/**/*.gradle.kts', 'project_raw/**/gradle-wrapper.properties') }}
-          restore-keys: |
-            gradle-fast-${{ runner.os }}-j${{ steps.java.outputs.v }}-
+          flutter-version: "3.41.4"
+          channel: "stable"
+          cache: true
+
+      # Fast path: tidak menjalankan flutter analyze (hemat 1–3 menit).
+      # Logs eror tetap akurat dari step Build APK (Gradle/Dart output asli).
 
       - name: Get dependencies
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
-          flutter pub get || { echo "⚠️ pub get gagal, ulangi tanpa pubspec.lock"; rm -f pubspec.lock; flutter pub get; }
+          if [ ! -f "pubspec.yaml" ]; then
+            echo "❌ pubspec.yaml tidak ditemukan di $PWD"
+            ls -la
+            exit 1
+          fi
+          # timeout + retry ringan
+          flutter pub get || flutter pub get
 
-      - name: Build APK
+      - name: Build APK (Fast)
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
-          MODE="${{ github.event.inputs.build_type }}"
-          FLAGS="--target-platform android-arm64"
-          [ "$MODE" = "release" ] && FLAGS="$FLAGS --no-tree-shake-icons"
-          if flutter build apk -h 2>/dev/null | grep -q -- "--android-skip-build-dependency-validation"; then
-            FLAGS="$FLAGS --android-skip-build-dependency-validation"
-          fi
-          flutter build apk --$MODE $FLAGS --no-pub
+          set -o pipefail
+          BUILD_TYPE="${{ github.event.inputs.build_type }}"
+          if [ "$BUILD_TYPE" != "debug" ]; then BUILD_TYPE="release"; fi
 
-      - name: Kumpulkan APK
+          # Target arm64 + armeabi-v7a (32 & 64 bit) — sama kompatibilitas, lebih cepat dari full fat tanpa x86
+          if [ -f "pubspec.yaml" ]; then
+            echo "=== flutter build apk --$BUILD_TYPE ==="
+            flutter build apk --$BUILD_TYPE \
+              --target-platform android-arm,android-arm64 \
+              2>&1 | tee build_log.txt
+          else
+            GRADLE_PATH=$(find . -name "gradlew" | head -n 1)
+            if [ -z "$GRADLE_PATH" ]; then
+              echo "❌ gradlew tidak ditemukan"
+              exit 1
+            fi
+            GRADLE_DIR=$(dirname "$GRADLE_PATH")
+            cd "$GRADLE_DIR" && chmod +x gradlew
+            if [ "$BUILD_TYPE" = "debug" ]; then
+              ./gradlew assembleDebug 2>&1 | tee build_log.txt
+            else
+              ./gradlew assembleRelease 2>&1 | tee build_log.txt
+            fi
+          fi
+
+      - name: Check APK Output
         run: |
-          mkdir -p "$GITHUB_WORKSPACE/apk_out"
-          APK=$(find "$PROJECT_DIR" -path '*/build/*' -name '*.apk' ! -name '*unaligned*' -printf '%s %p\n' | sort -rn | head -n 1 | cut -d' ' -f2-)
-          if [ -z "$APK" ]; then echo "❌ File .apk tidak ditemukan setelah build"; exit 1; fi
-          cp "$APK" "$GITHUB_WORKSPACE/apk_out/"
+          APK_FOUND=$(find "$GITHUB_WORKSPACE" -name "*.apk" -type f | head -n 1)
+          if [ -z "$APK_FOUND" ]; then
+            echo "❌ APK tidak ditemukan"
+            echo "=== build log (tail) ==="
+            tail -n 80 "${{ env.PROJECT_DIR }}/build_log.txt" 2>/dev/null || true
+            exit 1
+          fi
+          APK_PATH=$(echo "$APK_FOUND" | sed "s|$GITHUB_WORKSPACE/||")
+          echo "APK_PATH=$APK_PATH" >> $GITHUB_ENV
+          echo "PROJECT_DIR=$GITHUB_WORKSPACE" >> $GITHUB_ENV
+          ls -lh "$APK_FOUND"
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: flutter-fast-${{ github.event.inputs.tag }}
-          path: apk_out/*.apk
+          name: flutter-${{ github.event.inputs.build_type }}-${{ github.event.inputs.tag }}
+          path: ${{ env.PROJECT_DIR }}/${{ env.APK_PATH }}
           retention-days: 1
-          compression-level: 0
           if-no-files-found: error
