@@ -1,8 +1,5 @@
 name: Build Flutter APK (Fast)
 
-# Pipeline cepat: skip analyze, cache Flutter, APK arm + arm64.
-# Setelah sukses: upload artifact + coba kirim ke Telegram (secret TELEGRAM_BOT_TOKEN).
-# File besar: bot tetap ambil artifact (GramJS) — sama andal seperti build biasa.
 on:
   workflow_dispatch:
     inputs:
@@ -55,7 +52,7 @@ jobs:
         run: |
           set -e
           if ! unzip -t project.zip > /dev/null 2>&1; then
-            echo "❌ ZIP tidak valid"
+            echo "ZIP tidak valid"
             head -c 400 project.zip || true
             exit 1
           fi
@@ -88,7 +85,7 @@ jobs:
         run: |
           set -e
           if [ ! -f "pubspec.yaml" ]; then
-            echo "❌ pubspec.yaml tidak ditemukan"
+            echo "pubspec.yaml tidak ditemukan"
             find . -maxdepth 3 -name pubspec.yaml || true
             exit 1
           fi
@@ -101,7 +98,6 @@ jobs:
           BUILD_TYPE="${{ github.event.inputs.build_type }}"
           if [ "$BUILD_TYPE" != "debug" ]; then BUILD_TYPE="release"; fi
           echo "=== flutter build apk --$BUILD_TYPE (arm,arm64) ==="
-          # arm + arm64 = 32 & 64 bit, tanpa x86 (lebih cepat, APK tetap jalan di HP)
           flutter build apk --$BUILD_TYPE \
             --target-platform android-arm,android-arm64
 
@@ -111,11 +107,10 @@ jobs:
           set -e
           APK_FOUND=$(find "$GITHUB_WORKSPACE" -type f -name "*.apk" | head -n 1)
           if [ -z "$APK_FOUND" ]; then
-            echo "❌ APK tidak ditemukan"
+            echo "APK tidak ditemukan"
             find "$GITHUB_WORKSPACE" -name "*.apk" || true
             exit 1
           fi
-          # Salin ke path tetap agar upload mudah
           mkdir -p "$GITHUB_WORKSPACE/apk_out"
           cp "$APK_FOUND" "$GITHUB_WORKSPACE/apk_out/app.apk"
           SIZE=$(stat -c%s "$GITHUB_WORKSPACE/apk_out/app.apk" 2>/dev/null || stat -f%z "$GITHUB_WORKSPACE/apk_out/app.apk")
@@ -133,8 +128,6 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
-      # Kirim ke Telegram dari runner (cepat). File sangat besar: Bot API bisa
-      # gagal — bot tetap mengirim via GramJS dari artifact (path andal).
       - name: Send APK to Telegram
         if: ${{ github.event.inputs.telegram_chat_id != '' }}
         env:
@@ -145,7 +138,7 @@ jobs:
           BUILD_TYPE: ${{ github.event.inputs.build_type }}
         run: |
           if [ -z "$TG_TOKEN" ]; then
-            echo "TELEGRAM_BOT_TOKEN secret kosong — skip send dari Actions (bot yang kirim)."
+            echo "TELEGRAM_BOT_TOKEN secret kosong - skip send dari Actions"
             exit 0
           fi
           if [ ! -f "$APK_FILE" ]; then
@@ -154,24 +147,20 @@ jobs:
           fi
           SIZE=${APK_SIZE:-0}
           echo "APK size: $SIZE bytes"
-          CAPTION="⚡ Build Fast selesai
-Tag: ${BUILD_TAG}
-Mode: ${BUILD_TYPE}
-Size: $SIZE bytes"
-          # Coba kirim langsung (beberapa setup bot/local API longgarkan limit)
+          CAPTION="Build Fast OK | Tag ${BUILD_TAG} | Mode ${BUILD_TYPE} | Size ${SIZE} bytes"
           set +e
           HTTP=$(curl -sS -o /tmp/tg_resp.json -w "%{http_code}" \
-            -F chat_id="$TG_CHAT" \
-            -F caption="$CAPTION" \
-            -F document=@"$APK_FILE" \
+            -F "chat_id=${TG_CHAT}" \
+            -F "caption=${CAPTION}" \
+            -F "document=@${APK_FILE}" \
             "https://api.telegram.org/bot${TG_TOKEN}/sendDocument")
           set -e
-          echo "Telegram HTTP: $HTTP"
+          echo "Telegram HTTP: ${HTTP}"
           head -c 500 /tmp/tg_resp.json || true
-          if [ "$HTTP" = "200" ]; then
+          if [ "${HTTP}" = "200" ]; then
             echo "TG_SENT=1" >> $GITHUB_ENV
-            echo "✅ APK terkirim dari Actions"
+            echo "APK terkirim dari Actions"
           else
             echo "TG_SENT=0" >> $GITHUB_ENV
-            echo "⚠️ Kirim dari Actions gagal — bot akan kirim dari artifact (aman untuk file besar)"
+            echo "Kirim dari Actions gagal - bot akan kirim dari artifact"
           fi
