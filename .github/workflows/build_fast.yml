@@ -1,7 +1,8 @@
 name: Build Flutter APK (Fast)
 
-# Pipeline cepat: skip analyze, cache Flutter, target arm64+arm (sup 32/64).
-# Input sama dengan build.yml agar bot tidak perlu ubah logic upload.
+# Pipeline cepat: skip analyze, cache Flutter, APK arm + arm64.
+# Setelah sukses: upload artifact + coba kirim ke Telegram (secret TELEGRAM_BOT_TOKEN).
+# File besar: bot tetap ambil artifact (GramJS) — sama andal seperti build biasa.
 on:
   workflow_dispatch:
     inputs:
@@ -15,15 +16,19 @@ on:
         description: "debug / release"
         required: true
         default: "release"
+      telegram_chat_id:
+        description: "Telegram chat id penerima APK (opsional)"
+        required: false
+        default: ""
       only_analyze:
-        description: "Hanya jalankan analyze (true/false) — di fast selalu diabaikan"
+        description: "Diabaikan di fast pipeline"
         required: false
         default: "false"
 
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     env:
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
 
@@ -35,38 +40,35 @@ jobs:
 
       - name: Download ZIP project
         run: |
+          set -e
           echo "=== Downloading ZIP ==="
-          curl -L \
+          curl -L --retry 3 --retry-delay 2 \
             -H "Authorization: Bearer ${{ secrets.GH_TOKEN }}" \
             -H "Accept: application/octet-stream" \
             "${{ github.event.inputs.zip_url }}" \
             -o project.zip \
-            -w "\n=== HTTP Status: %{http_code} ===\n"
-
+            -w "\nHTTP %{http_code}\n"
           ls -lh project.zip
           file project.zip
 
       - name: Extract ZIP
         run: |
-          echo "=== Validating ZIP ==="
+          set -e
           if ! unzip -t project.zip > /dev/null 2>&1; then
-            echo "❌ File bukan ZIP valid!"
-            head -c 500 project.zip || true
+            echo "❌ ZIP tidak valid"
+            head -c 400 project.zip || true
             exit 1
           fi
-          echo "✅ ZIP valid"
           unzip -q project.zip -d project_raw
-
           SUB_DIR_COUNT=$(find project_raw -maxdepth 1 -mindepth 1 -type d | wc -l)
           FILE_COUNT=$(find project_raw -maxdepth 1 -mindepth 1 -type f | wc -l)
-
           if [ "$SUB_DIR_COUNT" -eq 1 ] && [ "$FILE_COUNT" -eq 0 ]; then
             PROJECT_DIR=$(find project_raw -maxdepth 1 -mindepth 1 -type d | head -n 1)
           else
             PROJECT_DIR="project_raw"
           fi
           echo "PROJECT_DIR=$PROJECT_DIR" >> $GITHUB_ENV
-          echo "Project dir: $PROJECT_DIR"
+          echo "Project: $PROJECT_DIR"
 
       - name: Setup Java
         uses: actions/setup-java@v4
@@ -77,70 +79,99 @@ jobs:
       - name: Setup Flutter
         uses: subosito/flutter-action@main
         with:
-          flutter-version: "3.41.4"
+          flutter-version: "3.41.9"
           channel: "stable"
           cache: true
-
-      # Fast path: tidak menjalankan flutter analyze (hemat 1–3 menit).
-      # Logs eror tetap akurat dari step Build APK (Gradle/Dart output asli).
 
       - name: Get dependencies
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
+          set -e
           if [ ! -f "pubspec.yaml" ]; then
-            echo "❌ pubspec.yaml tidak ditemukan di $PWD"
-            ls -la
+            echo "❌ pubspec.yaml tidak ditemukan"
+            find . -maxdepth 3 -name pubspec.yaml || true
             exit 1
           fi
-          # timeout + retry ringan
-          flutter pub get || flutter pub get
+          flutter pub get
 
       - name: Build APK (Fast)
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
-          set -o pipefail
+          set -e
           BUILD_TYPE="${{ github.event.inputs.build_type }}"
           if [ "$BUILD_TYPE" != "debug" ]; then BUILD_TYPE="release"; fi
+          echo "=== flutter build apk --$BUILD_TYPE (arm,arm64) ==="
+          # arm + arm64 = 32 & 64 bit, tanpa x86 (lebih cepat, APK tetap jalan di HP)
+          flutter build apk --$BUILD_TYPE \
+            --target-platform android-arm,android-arm64
 
-          # Target arm64 + armeabi-v7a (32 & 64 bit) — sama kompatibilitas, lebih cepat dari full fat tanpa x86
-          if [ -f "pubspec.yaml" ]; then
-            echo "=== flutter build apk --$BUILD_TYPE ==="
-            flutter build apk --$BUILD_TYPE \
-              --target-platform android-arm,android-arm64 \
-              2>&1 | tee build_log.txt
-          else
-            GRADLE_PATH=$(find . -name "gradlew" | head -n 1)
-            if [ -z "$GRADLE_PATH" ]; then
-              echo "❌ gradlew tidak ditemukan"
-              exit 1
-            fi
-            GRADLE_DIR=$(dirname "$GRADLE_PATH")
-            cd "$GRADLE_DIR" && chmod +x gradlew
-            if [ "$BUILD_TYPE" = "debug" ]; then
-              ./gradlew assembleDebug 2>&1 | tee build_log.txt
-            else
-              ./gradlew assembleRelease 2>&1 | tee build_log.txt
-            fi
-          fi
-
-      - name: Check APK Output
+      - name: Locate APK
+        id: apk
         run: |
-          APK_FOUND=$(find "$GITHUB_WORKSPACE" -name "*.apk" -type f | head -n 1)
+          set -e
+          APK_FOUND=$(find "$GITHUB_WORKSPACE" -type f -name "*.apk" | head -n 1)
           if [ -z "$APK_FOUND" ]; then
             echo "❌ APK tidak ditemukan"
-            echo "=== build log (tail) ==="
-            tail -n 80 "${{ env.PROJECT_DIR }}/build_log.txt" 2>/dev/null || true
+            find "$GITHUB_WORKSPACE" -name "*.apk" || true
             exit 1
           fi
-          APK_PATH=$(echo "$APK_FOUND" | sed "s|$GITHUB_WORKSPACE/||")
-          echo "APK_PATH=$APK_PATH" >> $GITHUB_ENV
-          echo "PROJECT_DIR=$GITHUB_WORKSPACE" >> $GITHUB_ENV
-          ls -lh "$APK_FOUND"
+          # Salin ke path tetap agar upload mudah
+          mkdir -p "$GITHUB_WORKSPACE/apk_out"
+          cp "$APK_FOUND" "$GITHUB_WORKSPACE/apk_out/app.apk"
+          SIZE=$(stat -c%s "$GITHUB_WORKSPACE/apk_out/app.apk" 2>/dev/null || stat -f%z "$GITHUB_WORKSPACE/apk_out/app.apk")
+          echo "APK_PATH=apk_out/app.apk" >> $GITHUB_ENV
+          echo "APK_SIZE=$SIZE" >> $GITHUB_ENV
+          echo "size_bytes=$SIZE" >> $GITHUB_OUTPUT
+          ls -lh "$GITHUB_WORKSPACE/apk_out/app.apk"
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: flutter-${{ github.event.inputs.build_type }}-${{ github.event.inputs.tag }}
-          path: ${{ env.PROJECT_DIR }}/${{ env.APK_PATH }}
+          path: apk_out/app.apk
           retention-days: 1
           if-no-files-found: error
+          compression-level: 0
+
+      # Kirim ke Telegram dari runner (cepat). File sangat besar: Bot API bisa
+      # gagal — bot tetap mengirim via GramJS dari artifact (path andal).
+      - name: Send APK to Telegram
+        if: ${{ github.event.inputs.telegram_chat_id != '' }}
+        env:
+          TG_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TG_CHAT: ${{ github.event.inputs.telegram_chat_id }}
+          APK_FILE: ${{ github.workspace }}/apk_out/app.apk
+          BUILD_TAG: ${{ github.event.inputs.tag }}
+          BUILD_TYPE: ${{ github.event.inputs.build_type }}
+        run: |
+          if [ -z "$TG_TOKEN" ]; then
+            echo "TELEGRAM_BOT_TOKEN secret kosong — skip send dari Actions (bot yang kirim)."
+            exit 0
+          fi
+          if [ ! -f "$APK_FILE" ]; then
+            echo "APK file missing"
+            exit 0
+          fi
+          SIZE=${APK_SIZE:-0}
+          echo "APK size: $SIZE bytes"
+          CAPTION="⚡ Build Fast selesai
+Tag: ${BUILD_TAG}
+Mode: ${BUILD_TYPE}
+Size: $SIZE bytes"
+          # Coba kirim langsung (beberapa setup bot/local API longgarkan limit)
+          set +e
+          HTTP=$(curl -sS -o /tmp/tg_resp.json -w "%{http_code}" \
+            -F chat_id="$TG_CHAT" \
+            -F caption="$CAPTION" \
+            -F document=@"$APK_FILE" \
+            "https://api.telegram.org/bot${TG_TOKEN}/sendDocument")
+          set -e
+          echo "Telegram HTTP: $HTTP"
+          head -c 500 /tmp/tg_resp.json || true
+          if [ "$HTTP" = "200" ]; then
+            echo "TG_SENT=1" >> $GITHUB_ENV
+            echo "✅ APK terkirim dari Actions"
+          else
+            echo "TG_SENT=0" >> $GITHUB_ENV
+            echo "⚠️ Kirim dari Actions gagal — bot akan kirim dari artifact (aman untuk file besar)"
+          fi
