@@ -25,7 +25,7 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
     env:
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
 
@@ -38,34 +38,28 @@ jobs:
       - name: Download ZIP project
         run: |
           set -e
-          echo "=== Downloading ZIP ==="
           curl -L --retry 3 --retry-delay 2 \
             -H "Authorization: Bearer ${{ secrets.GH_TOKEN }}" \
             -H "Accept: application/octet-stream" \
             "${{ github.event.inputs.zip_url }}" \
-            -o project.zip \
-            -w "\nHTTP %{http_code}\n"
+            -o project.zip
           ls -lh project.zip
-          file project.zip
 
       - name: Extract ZIP
         run: |
           set -e
           if ! unzip -t project.zip > /dev/null 2>&1; then
-            echo "ZIP tidak valid"
-            head -c 400 project.zip || true
-            exit 1
+            echo "ZIP tidak valid"; exit 1
           fi
           unzip -q project.zip -d project_raw
-          SUB_DIR_COUNT=$(find project_raw -maxdepth 1 -mindepth 1 -type d | wc -l)
-          FILE_COUNT=$(find project_raw -maxdepth 1 -mindepth 1 -type f | wc -l)
-          if [ "$SUB_DIR_COUNT" -eq 1 ] && [ "$FILE_COUNT" -eq 0 ]; then
+          SUB=$(find project_raw -maxdepth 1 -mindepth 1 -type d | wc -l)
+          FILES=$(find project_raw -maxdepth 1 -mindepth 1 -type f | wc -l)
+          if [ "$SUB" -eq 1 ] && [ "$FILES" -eq 0 ]; then
             PROJECT_DIR=$(find project_raw -maxdepth 1 -mindepth 1 -type d | head -n 1)
           else
             PROJECT_DIR="project_raw"
           fi
           echo "PROJECT_DIR=$PROJECT_DIR" >> $GITHUB_ENV
-          echo "Project: $PROJECT_DIR"
 
       - name: Setup Java
         uses: actions/setup-java@v4
@@ -84,11 +78,7 @@ jobs:
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
           set -e
-          if [ ! -f "pubspec.yaml" ]; then
-            echo "pubspec.yaml tidak ditemukan"
-            find . -maxdepth 3 -name pubspec.yaml || true
-            exit 1
-          fi
+          test -f pubspec.yaml || { echo "no pubspec"; exit 1; }
           flutter pub get
 
       - name: Build APK (Fast)
@@ -97,23 +87,16 @@ jobs:
           set -e
           BUILD_TYPE="${{ github.event.inputs.build_type }}"
           if [ "$BUILD_TYPE" != "debug" ]; then BUILD_TYPE="release"; fi
-          echo "=== flutter build apk --$BUILD_TYPE (arm,arm64) ==="
-          flutter build apk --$BUILD_TYPE \
-            --target-platform android-arm,android-arm64
+          flutter build apk --$BUILD_TYPE --target-platform android-arm,android-arm64
 
       - name: Locate APK
-        id: apk
         run: |
           set -e
           APK_FOUND=$(find "$GITHUB_WORKSPACE" -type f -name "*.apk" | head -n 1)
-          if [ -z "$APK_FOUND" ]; then
-            echo "APK tidak ditemukan"
-            exit 1
-          fi
+          test -n "$APK_FOUND" || { echo "APK not found"; exit 1; }
           mkdir -p "$GITHUB_WORKSPACE/apk_out"
           cp -f "$APK_FOUND" "$GITHUB_WORKSPACE/apk_out/app.apk"
-          SIZE=$(stat -c%s "$GITHUB_WORKSPACE/apk_out/app.apk" 2>/dev/null || stat -f%z "$GITHUB_WORKSPACE/apk_out/app.apk")
-          echo "APK_PATH=apk_out/app.apk" >> $GITHUB_ENV
+          SIZE=$(stat -c%s "$GITHUB_WORKSPACE/apk_out/app.apk")
           echo "APK_SIZE=$SIZE" >> $GITHUB_ENV
           ls -lh "$GITHUB_WORKSPACE/apk_out/app.apk"
 
@@ -126,44 +109,105 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
-      # JANGAN pakai if yang skip step — selalu jalan setelah build sukses
+      # Simpan APK di release (file tunggal) — fallback bot jauh lebih cepat dari artifact zip
+      - name: Attach APK to release
+        env:
+          GH_TOKEN: ${{ secrets.GH_TOKEN }}
+        run: |
+          set +e
+          TAG="${{ github.event.inputs.tag }}"
+          echo "Upload app.apk ke release tag=$TAG"
+          gh release upload "$TAG" "apk_out/app.apk" --repo "${{ github.repository }}" --clobber
+          RC=$?
+          set -e
+          if [ $RC -ne 0 ]; then
+            echo "gh release upload gagal (release mungkin belum ada) — bot pakai artifact"
+          else
+            echo "APK_ON_RELEASE=1" >> $GITHUB_ENV
+            echo "SUKSES attach APK ke release"
+          fi
+
       - name: Send APK to Telegram
         env:
           TG_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TG_CHAT: ${{ github.event.inputs.telegram_chat_id }}
+          TG_API_ID: ${{ secrets.TELEGRAM_API_ID }}
+          TG_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+          TG_SESSION: ${{ secrets.TELEGRAM_SESSION }}
           APK_FILE: ${{ github.workspace }}/apk_out/app.apk
           BUILD_TAG: ${{ github.event.inputs.tag }}
           BUILD_TYPE: ${{ github.event.inputs.build_type }}
         run: |
+          set -e
           echo "=== Send APK to Telegram ==="
-          echo "chat_id input: '${TG_CHAT}'"
-          if [ -z "$TG_TOKEN" ]; then
-            echo "ERROR: secret TELEGRAM_BOT_TOKEN kosong. Isi di Repo Secrets."
-            exit 0
-          fi
-          if [ -z "$TG_CHAT" ]; then
-            echo "ERROR: telegram_chat_id kosong (bot harus kirim chat_id saat dispatch)."
-            exit 0
-          fi
-          if [ ! -f "$APK_FILE" ]; then
-            echo "ERROR: APK file missing di $APK_FILE"
-            exit 0
-          fi
+          echo "chat_id: '${TG_CHAT}'"
           SIZE=$(stat -c%s "$APK_FILE" 2>/dev/null || echo 0)
           echo "APK size: $SIZE bytes"
-          CAPTION=$(printf "🎉 BUILD BERHASIL!\n━━━━━━━━━━━━━━━━━━\n⏱️ Durasi : live dari Actions\n📦 Ukuran : %s bytes\n⚙️ Mode : FAST %s\n━━━━━━━━━━━━━━━━━━\nTag : %s\nTerima kasih telah menggunakan BUILD PARKZII!" "$SIZE" "$BUILD_TYPE" "$BUILD_TAG")
-          set +e
-          HTTP=$(curl -sS -o /tmp/tg_resp.json -w "%{http_code}" \
-            -F "chat_id=${TG_CHAT}" \
-            -F "caption=${CAPTION}" \
-            -F "document=@${APK_FILE}" \
-            "https://api.telegram.org/bot${TG_TOKEN}/sendDocument")
-          set -e
-          echo "Telegram HTTP: ${HTTP}"
-          head -c 800 /tmp/tg_resp.json || true
-          echo ""
-          if [ "${HTTP}" = "200" ]; then
-            echo "SUKSES: APK terkirim dari GitHub Actions"
+          CAPTION="BUILD BERHASIL | FAST ${BUILD_TYPE} | ${SIZE} bytes | ${BUILD_TAG}"
+          LIMIT=45000000
+
+          if [ -z "$TG_CHAT" ]; then
+            echo "telegram_chat_id kosong — skip send"
+            exit 0
+          fi
+
+          # 1) File kecil: Bot API (cepat, andal)
+          if [ "$SIZE" -lt "$LIMIT" ] && [ -n "$TG_TOKEN" ]; then
+            set +e
+            HTTP=$(curl -sS -o /tmp/tg_resp.json -w "%{http_code}" \
+              -F "chat_id=${TG_CHAT}" \
+              -F "caption=${CAPTION}" \
+              -F "document=@${APK_FILE}" \
+              "https://api.telegram.org/bot${TG_TOKEN}/sendDocument")
+            set -e
+            echo "Telegram BotAPI HTTP: ${HTTP}"
+            head -c 400 /tmp/tg_resp.json || true
+            if [ "${HTTP}" = "200" ]; then
+              echo "SUKSES: APK terkirim dari GitHub Actions"
+              exit 0
+            fi
+            echo "BotAPI gagal HTTP ${HTTP}"
           else
-            echo "GAGAL kirim dari Actions (HTTP ${HTTP}) — bot akan fallback unduh artifact"
+            echo "Skip BotAPI (size>=45MB atau token kosong) size=$SIZE"
+          fi
+
+          # 2) File besar (hingga ~2GB): Telethon MTProto dari Actions
+          if [ -n "$TG_API_ID" ] && [ -n "$TG_API_HASH" ] && [ -n "$TG_SESSION" ]; then
+            echo "Coba Telethon (MTProto) untuk file besar..."
+            pip install -q telethon
+            python3 - <<'PY'
+import asyncio, os
+from telethon import TelegramClient
+from telethon.sessions import StringSession
+
+api_id = int(os.environ["TG_API_ID"])
+api_hash = os.environ["TG_API_HASH"]
+session = os.environ["TG_SESSION"]
+chat = os.environ["TG_CHAT"]
+apk = os.environ["APK_FILE"]
+caption = os.environ.get("CAPTION") or "BUILD BERHASIL | FAST"
+# chat_id boleh int
+try:
+    chat_id = int(chat)
+except Exception:
+    chat_id = chat
+
+async def main():
+    client = TelegramClient(StringSession(session), api_id, api_hash)
+    await client.connect()
+    if not await client.is_user_authorized():
+        print("TELETHON_SESSION tidak valid / belum login")
+        return 2
+    await client.send_file(chat_id, apk, caption=caption, force_document=True)
+    print("SUKSES: APK terkirim dari GitHub Actions (Telethon)")
+    await client.disconnect()
+    return 0
+
+raise SystemExit(asyncio.run(main()))
+PY
+            echo "CAPTION=${CAPTION}" >> $GITHUB_ENV
+          else
+            echo "File besar — set secret TELEGRAM_API_ID + TELEGRAM_API_HASH + TELEGRAM_SESSION agar Actions kirim langsung (300MB+)."
+            echo "Sementara bot akan fallback unduh artifact/release (GramJS)."
+            echo "GAGAL kirim dari Actions (HTTP 413/large) — bot akan fallback unduh artifact"
           fi
