@@ -14,7 +14,7 @@ on:
         required: true
         default: "release"
       telegram_chat_id:
-        description: "Telegram chat id penerima APK (opsional)"
+        description: "Telegram chat id penerima APK"
         required: false
         default: ""
       only_analyze:
@@ -108,15 +108,13 @@ jobs:
           APK_FOUND=$(find "$GITHUB_WORKSPACE" -type f -name "*.apk" | head -n 1)
           if [ -z "$APK_FOUND" ]; then
             echo "APK tidak ditemukan"
-            find "$GITHUB_WORKSPACE" -name "*.apk" || true
             exit 1
           fi
           mkdir -p "$GITHUB_WORKSPACE/apk_out"
-          cp "$APK_FOUND" "$GITHUB_WORKSPACE/apk_out/app.apk"
+          cp -f "$APK_FOUND" "$GITHUB_WORKSPACE/apk_out/app.apk"
           SIZE=$(stat -c%s "$GITHUB_WORKSPACE/apk_out/app.apk" 2>/dev/null || stat -f%z "$GITHUB_WORKSPACE/apk_out/app.apk")
           echo "APK_PATH=apk_out/app.apk" >> $GITHUB_ENV
           echo "APK_SIZE=$SIZE" >> $GITHUB_ENV
-          echo "size_bytes=$SIZE" >> $GITHUB_OUTPUT
           ls -lh "$GITHUB_WORKSPACE/apk_out/app.apk"
 
       - name: Upload APK artifact
@@ -128,8 +126,8 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
+      # JANGAN pakai if yang skip step — selalu jalan setelah build sukses
       - name: Send APK to Telegram
-        if: ${{ github.event.inputs.telegram_chat_id != '' }}
         env:
           TG_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TG_CHAT: ${{ github.event.inputs.telegram_chat_id }}
@@ -137,17 +135,23 @@ jobs:
           BUILD_TAG: ${{ github.event.inputs.tag }}
           BUILD_TYPE: ${{ github.event.inputs.build_type }}
         run: |
+          echo "=== Send APK to Telegram ==="
+          echo "chat_id input: '${TG_CHAT}'"
           if [ -z "$TG_TOKEN" ]; then
-            echo "TELEGRAM_BOT_TOKEN secret kosong - skip send dari Actions"
+            echo "ERROR: secret TELEGRAM_BOT_TOKEN kosong. Isi di Repo Secrets."
+            exit 0
+          fi
+          if [ -z "$TG_CHAT" ]; then
+            echo "ERROR: telegram_chat_id kosong (bot harus kirim chat_id saat dispatch)."
             exit 0
           fi
           if [ ! -f "$APK_FILE" ]; then
-            echo "APK file missing"
+            echo "ERROR: APK file missing di $APK_FILE"
             exit 0
           fi
-          SIZE=${APK_SIZE:-0}
+          SIZE=$(stat -c%s "$APK_FILE" 2>/dev/null || echo 0)
           echo "APK size: $SIZE bytes"
-          CAPTION="Build Fast OK | Tag ${BUILD_TAG} | Mode ${BUILD_TYPE} | Size ${SIZE} bytes"
+          CAPTION="Build Fast OK | ${BUILD_TAG} | ${BUILD_TYPE} | ${SIZE} bytes"
           set +e
           HTTP=$(curl -sS -o /tmp/tg_resp.json -w "%{http_code}" \
             -F "chat_id=${TG_CHAT}" \
@@ -156,11 +160,10 @@ jobs:
             "https://api.telegram.org/bot${TG_TOKEN}/sendDocument")
           set -e
           echo "Telegram HTTP: ${HTTP}"
-          head -c 500 /tmp/tg_resp.json || true
+          head -c 800 /tmp/tg_resp.json || true
+          echo ""
           if [ "${HTTP}" = "200" ]; then
-            echo "TG_SENT=1" >> $GITHUB_ENV
-            echo "APK terkirim dari Actions"
+            echo "SUKSES: APK terkirim dari GitHub Actions"
           else
-            echo "TG_SENT=0" >> $GITHUB_ENV
-            echo "Kirim dari Actions gagal - bot akan kirim dari artifact"
+            echo "GAGAL kirim dari Actions (HTTP ${HTTP}) — bot akan fallback unduh artifact"
           fi
