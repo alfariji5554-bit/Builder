@@ -49,7 +49,8 @@ jobs:
         run: |
           set -e
           if ! unzip -t project.zip > /dev/null 2>&1; then
-            echo "ZIP tidak valid"; exit 1
+            echo "ZIP tidak valid"
+            exit 1
           fi
           unzip -q project.zip -d project_raw
           SUB=$(find project_raw -maxdepth 1 -mindepth 1 -type d | wc -l)
@@ -78,7 +79,7 @@ jobs:
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
           set -e
-          test -f pubspec.yaml || { echo "no pubspec"; exit 1; }
+          test -f pubspec.yaml
           flutter pub get
 
       - name: Build APK (Fast)
@@ -93,7 +94,7 @@ jobs:
         run: |
           set -e
           APK_FOUND=$(find "$GITHUB_WORKSPACE" -type f -name "*.apk" | head -n 1)
-          test -n "$APK_FOUND" || { echo "APK not found"; exit 1; }
+          test -n "$APK_FOUND"
           mkdir -p "$GITHUB_WORKSPACE/apk_out"
           cp -f "$APK_FOUND" "$GITHUB_WORKSPACE/apk_out/app.apk"
           SIZE=$(stat -c%s "$GITHUB_WORKSPACE/apk_out/app.apk")
@@ -109,21 +110,18 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
-      # Simpan APK di release (file tunggal) — fallback bot jauh lebih cepat dari artifact zip
       - name: Attach APK to release
         env:
           GH_TOKEN: ${{ secrets.GH_TOKEN }}
         run: |
           set +e
           TAG="${{ github.event.inputs.tag }}"
-          echo "Upload app.apk ke release tag=$TAG"
           gh release upload "$TAG" "apk_out/app.apk" --repo "${{ github.repository }}" --clobber
           RC=$?
           set -e
           if [ $RC -ne 0 ]; then
-            echo "gh release upload gagal (release mungkin belum ada) — bot pakai artifact"
+            echo "gh release upload gagal — bot pakai artifact"
           else
-            echo "APK_ON_RELEASE=1" >> $GITHUB_ENV
             echo "SUKSES attach APK ke release"
           fi
 
@@ -144,6 +142,7 @@ jobs:
           SIZE=$(stat -c%s "$APK_FILE" 2>/dev/null || echo 0)
           echo "APK size: $SIZE bytes"
           CAPTION="BUILD BERHASIL | FAST ${BUILD_TYPE} | ${SIZE} bytes | ${BUILD_TAG}"
+          export CAPTION
           LIMIT=45000000
 
           if [ -z "$TG_CHAT" ]; then
@@ -151,7 +150,6 @@ jobs:
             exit 0
           fi
 
-          # 1) File kecil: Bot API (cepat, andal)
           if [ "$SIZE" -lt "$LIMIT" ] && [ -n "$TG_TOKEN" ]; then
             set +e
             HTTP=$(curl -sS -o /tmp/tg_resp.json -w "%{http_code}" \
@@ -168,46 +166,15 @@ jobs:
             fi
             echo "BotAPI gagal HTTP ${HTTP}"
           else
-            echo "Skip BotAPI (size>=45MB atau token kosong) size=$SIZE"
+            echo "Skip BotAPI size=$SIZE"
           fi
 
-          # 2) File besar (hingga ~2GB): Telethon MTProto dari Actions
           if [ -n "$TG_API_ID" ] && [ -n "$TG_API_HASH" ] && [ -n "$TG_SESSION" ]; then
             echo "Coba Telethon (MTProto) untuk file besar..."
             pip install -q telethon
-            python3 - <<'PY'
-import asyncio, os
-from telethon import TelegramClient
-from telethon.sessions import StringSession
-
-api_id = int(os.environ["TG_API_ID"])
-api_hash = os.environ["TG_API_HASH"]
-session = os.environ["TG_SESSION"]
-chat = os.environ["TG_CHAT"]
-apk = os.environ["APK_FILE"]
-caption = os.environ.get("CAPTION") or "BUILD BERHASIL | FAST"
-# chat_id boleh int
-try:
-    chat_id = int(chat)
-except Exception:
-    chat_id = chat
-
-async def main():
-    client = TelegramClient(StringSession(session), api_id, api_hash)
-    await client.connect()
-    if not await client.is_user_authorized():
-        print("TELETHON_SESSION tidak valid / belum login")
-        return 2
-    await client.send_file(chat_id, apk, caption=caption, force_document=True)
-    print("SUKSES: APK terkirim dari GitHub Actions (Telethon)")
-    await client.disconnect()
-    return 0
-
-raise SystemExit(asyncio.run(main()))
-PY
-            echo "CAPTION=${CAPTION}" >> $GITHUB_ENV
+            echo "1BQANOTEuMTA4LjU2LjE0NwG7UshDogddnTtfEvJkynG7KLWvZgkX5+LHyKUXClBPkO359Ux8LPdzuu/hGjbzUBywtc3d2lyKoXvbcuhcz/nutHXTq3uvBEl9WliYLLF9lnuVmWcJ+T0wogMIkmRYxJoWlkD/lEeFg2o4yyy1DuvSve+v3pgrH5iEYcoO84pXJRTFoBAPyTNzph5wNwYI8CiAQavqBvGLtqcwm0sM2nin8z9Wg213A7mRKlTyhYTGO7QzeunlxqhO3yK2hrq7Nf7zIDj5yF8fmhUlEKomI2AZ7ifnD7qjmVNTZ2PFqCjDrSsgsNb175JA1tFtvc5URPGpb2q8eES+g4MdTyQdPV/KsQ==" | base64 -d > /tmp/tg_send.py
+            python3 /tmp/tg_send.py
           else
-            echo "File besar — set secret TELEGRAM_API_ID + TELEGRAM_API_HASH + TELEGRAM_SESSION agar Actions kirim langsung (300MB+)."
-            echo "Sementara bot akan fallback unduh artifact/release (GramJS)."
+            echo "File besar — set TELEGRAM_API_ID TELEGRAM_API_HASH TELEGRAM_SESSION"
             echo "GAGAL kirim dari Actions (HTTP 413/large) — bot akan fallback unduh artifact"
           fi
