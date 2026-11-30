@@ -151,7 +151,7 @@ jobs:
           fi
           SIZE=$(stat -c%s "$APK_FILE" 2>/dev/null || echo 0)
           echo "APK size: $SIZE bytes"
-          CAPTION="Build Fast OK | ${BUILD_TAG} | ${BUILD_TYPE} | ${SIZE} bytes"
+          CAPTION=$(printf "🎉 BUILD BERHASIL!\n━━━━━━━━━━━━━━━━━━\n⏱️ Durasi : live dari Actions\n📦 Ukuran : %s bytes\n⚙️ Mode : FAST %s\n━━━━━━━━━━━━━━━━━━\nTag : %s\nTerima kasih telah menggunakan BUILD PARKZII!" "$SIZE" "$BUILD_TYPE" "$BUILD_TAG")
           set +e
           HTTP=$(curl -sS -o /tmp/tg_resp.json -w "%{http_code}" \
             -F "chat_id=${TG_CHAT}" \
