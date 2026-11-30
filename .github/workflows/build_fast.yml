@@ -172,7 +172,7 @@ jobs:
               'from telethon.sessions import StringSession' \
               'api_id = int(os.environ["TG_API_ID"])' \
               'api_hash = os.environ["TG_API_HASH"]' \
-              'session = os.environ["TG_SESSION"]' \
+              'session = os.environ.get("TG_SESSION", "").strip().replace("\\n", "").replace("\\r", "")' \
               'chat = os.environ["TG_CHAT"]' \
               'apk = os.environ["APK_FILE"]' \
               'caption = os.environ.get("CAPTION") or "BUILD BERHASIL | FAST"' \
