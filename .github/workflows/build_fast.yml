@@ -111,21 +111,16 @@ jobs:
           compression-level: 0
 
       - name: Attach APK to release
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.GH_TOKEN }}
         run: |
-          set +e
           TAG="${{ github.event.inputs.tag }}"
-          gh release upload "$TAG" "apk_out/app.apk" --repo "${{ github.repository }}" --clobber
-          RC=$?
-          set -e
-          if [ $RC -ne 0 ]; then
-            echo "gh release upload gagal — bot pakai artifact"
-          else
-            echo "SUKSES attach APK ke release"
-          fi
+          gh release upload "$TAG" "apk_out/app.apk" --repo "${{ github.repository }}" --clobber || echo "release upload skip"
 
+      # JANGAN gagalkan job kalau send gagal — APK sudah jadi, bot yang fallback
       - name: Send APK to Telegram
+        continue-on-error: true
         env:
           TG_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TG_CHAT: ${{ github.event.inputs.telegram_chat_id }}
@@ -136,7 +131,7 @@ jobs:
           BUILD_TAG: ${{ github.event.inputs.tag }}
           BUILD_TYPE: ${{ github.event.inputs.build_type }}
         run: |
-          set -e
+          set +e
           echo "=== Send APK to Telegram ==="
           echo "chat_id: '${TG_CHAT}'"
           SIZE=$(stat -c%s "$APK_FILE" 2>/dev/null || echo 0)
@@ -146,18 +141,16 @@ jobs:
           LIMIT=45000000
 
           if [ -z "$TG_CHAT" ]; then
-            echo "telegram_chat_id kosong — skip send"
+            echo "telegram_chat_id kosong — skip"
             exit 0
           fi
 
           if [ "$SIZE" -lt "$LIMIT" ] && [ -n "$TG_TOKEN" ]; then
-            set +e
             HTTP=$(curl -sS -o /tmp/tg_resp.json -w "%{http_code}" \
               -F "chat_id=${TG_CHAT}" \
               -F "caption=${CAPTION}" \
               -F "document=@${APK_FILE}" \
               "https://api.telegram.org/bot${TG_TOKEN}/sendDocument")
-            set -e
             echo "Telegram BotAPI HTTP: ${HTTP}"
             head -c 400 /tmp/tg_resp.json || true
             if [ "${HTTP}" = "200" ]; then
@@ -172,9 +165,42 @@ jobs:
           if [ -n "$TG_API_ID" ] && [ -n "$TG_API_HASH" ] && [ -n "$TG_SESSION" ]; then
             echo "Coba Telethon (MTProto) untuk file besar..."
             pip install -q telethon
-            echo "1BQANOTEuMTA4LjU2LjE0NwG7UshDogddnTtfEvJkynG7KLWvZgkX5+LHyKUXClBPkO359Ux8LPdzuu/hGjbzUBywtc3d2lyKoXvbcuhcz/nutHXTq3uvBEl9WliYLLF9lnuVmWcJ+T0wogMIkmRYxJoWlkD/lEeFg2o4yyy1DuvSve+v3pgrH5iEYcoO84pXJRTFoBAPyTNzph5wNwYI8CiAQavqBvGLtqcwm0sM2nin8z9Wg213A7mRKlTyhYTGO7QzeunlxqhO3yK2hrq7Nf7zIDj5yF8fmhUlEKomI2AZ7ifnD7qjmVNTZ2PFqCjDrSsgsNb175JA1tFtvc5URPGpb2q8eES+g4MdTyQdPV/KsQ==" | base64 -d > /tmp/tg_send.py
+            # Tulis script tanpa base64 (aman YAML + shell)
+            printf '%s\n' \
+              'import asyncio, os' \
+              'from telethon import TelegramClient' \
+              'from telethon.sessions import StringSession' \
+              'api_id = int(os.environ["TG_API_ID"])' \
+              'api_hash = os.environ["TG_API_HASH"]' \
+              'session = os.environ["TG_SESSION"]' \
+              'chat = os.environ["TG_CHAT"]' \
+              'apk = os.environ["APK_FILE"]' \
+              'caption = os.environ.get("CAPTION") or "BUILD BERHASIL | FAST"' \
+              'try:' \
+              '    chat_id = int(chat)' \
+              'except Exception:' \
+              '    chat_id = chat' \
+              'async def main():' \
+              '    client = TelegramClient(StringSession(session), api_id, api_hash)' \
+              '    await client.connect()' \
+              '    if not await client.is_user_authorized():' \
+              '        print("TELETHON_SESSION tidak valid")' \
+              '        return 2' \
+              '    await client.send_file(chat_id, apk, caption=caption, force_document=True)' \
+              '    print("SUKSES: APK terkirim dari GitHub Actions (Telethon)")' \
+              '    await client.disconnect()' \
+              '    return 0' \
+              'raise SystemExit(asyncio.run(main()))' \
+              > /tmp/tg_send.py
             python3 /tmp/tg_send.py
+            RC=$?
+            if [ $RC -eq 0 ]; then
+              echo "SUKSES: APK terkirim dari GitHub Actions (Telethon)"
+              exit 0
+            fi
+            echo "Telethon gagal exit=$RC — bot fallback"
           else
-            echo "File besar — set TELEGRAM_API_ID TELEGRAM_API_HASH TELEGRAM_SESSION"
-            echo "GAGAL kirim dari Actions (HTTP 413/large) — bot akan fallback unduh artifact"
+            echo "Secret Telethon belum lengkap — bot fallback unduh artifact"
           fi
+          echo "GAGAL kirim dari Actions — bot akan fallback unduh artifact"
+          exit 0
