@@ -212,6 +212,49 @@ jobs:
             echo "NDK path: ${{ steps.setup-ndk.outputs.ndk-path }}"
           fi
 
+
+      - name: Sync NDK version with project
+        if: ${{ env.NEED_NDK == '1' }}
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          set -e
+          # Ambil versi NDK terpasang
+          NDK_PATH="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}"
+          VER=""
+          if [ -n "$NDK_PATH" ] && [ -f "$NDK_PATH/source.properties" ]; then
+            VER=$(grep -E '^Pkg\.Revision' "$NDK_PATH/source.properties" | head -1 | sed 's/.*= *//')
+          fi
+          echo "Installed NDK path=$NDK_PATH ver=$VER"
+          # Patch semua build.gradle / .kts: samakan ndkVersion ATAU hapus agar pakai ndk.dir
+          while IFS= read -r f; do
+            [ -f "$f" ] || continue
+            if [ -n "$VER" ]; then
+              # ganti ndkVersion "x.y.z" atau ndkVersion 'x.y.z'
+              sed -i -E "s/ndkVersion[[:space:]]*[\"'][0-9]+\.[0-9]+\.[0-9]+[\"']/ndkVersion \"$VER\"/g" "$f" || true
+              # Kotlin DSL: ndkVersion = "..."
+              sed -i -E "s/ndkVersion[[:space:]]*=[[:space:]]*[\"'][0-9]+\.[0-9]+\.[0-9]+[\"']/ndkVersion = \"$VER\"/g" "$f" || true
+              echo "Patched ndkVersion -> $VER in $f"
+            else
+              sed -i -E '/ndkVersion/d' "$f" || true
+              echo "Removed ndkVersion lines in $f"
+            fi
+          done < <(find . -maxdepth 5 \( -name 'build.gradle' -o -name 'build.gradle.kts' \) 2>/dev/null)
+          # Pastikan local.properties punya ndk.dir
+          if [ -n "$NDK_PATH" ]; then
+            for d in . android app; do
+              [ -d "$d" ] || continue
+              LP="$d/local.properties"
+              if [ -f "$LP" ] || [ "$d" = "." ] || [ "$d" = "android" ]; then
+                touch "$LP" 2>/dev/null || true
+                grep -q '^ndk.dir=' "$LP" 2>/dev/null && sed -i "s|^ndk.dir=.*|ndk.dir=$NDK_PATH|" "$LP" || echo "ndk.dir=$NDK_PATH" >> "$LP"
+                if [ -n "${ANDROID_SDK_ROOT:-$ANDROID_HOME}" ]; then
+                  SDK="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+                  grep -q '^sdk.dir=' "$LP" 2>/dev/null && sed -i "s|^sdk.dir=.*|sdk.dir=$SDK|" "$LP" || echo "sdk.dir=$SDK" >> "$LP"
+                fi
+              fi
+            done
+          fi
+
       - name: Setup Flutter
         if: ${{ env.PROJECT_TYPE == 'flutter' }}
         uses: subosito/flutter-action@main
