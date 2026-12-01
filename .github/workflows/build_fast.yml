@@ -220,42 +220,90 @@ jobs:
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
           set -e
-          # Ambil versi NDK terpasang
           NDK_PATH="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}"
           VER=""
           if [ -n "$NDK_PATH" ] && [ -f "$NDK_PATH/source.properties" ]; then
-            VER=$(grep -E '^Pkg\.Revision' "$NDK_PATH/source.properties" | head -1 | sed 's/.*= *//')
+            VER=$(grep -E '^Pkg\.Revision' "$NDK_PATH/source.properties" | head -1 | sed 's/.*= *//' | tr -d '
+')
           fi
-          echo "Installed NDK path=$NDK_PATH ver=$VER"
-          # Patch semua build.gradle / .kts: samakan ndkVersion ATAU hapus agar pakai ndk.dir
-          while IFS= read -r f; do
-            [ -f "$f" ] || continue
-            if [ -n "$VER" ]; then
-              # ganti ndkVersion "x.y.z" atau ndkVersion 'x.y.z'
-              sed -i -E "s/ndkVersion[[:space:]]*[\"'][0-9]+\.[0-9]+\.[0-9]+[\"']/ndkVersion \"$VER\"/g" "$f" || true
-              # Kotlin DSL: ndkVersion = "..."
-              sed -i -E "s/ndkVersion[[:space:]]*=[[:space:]]*[\"'][0-9]+\.[0-9]+\.[0-9]+[\"']/ndkVersion = \"$VER\"/g" "$f" || true
-              echo "Patched ndkVersion -> $VER in $f"
-            else
+          # fallback: parse path r27c → still need full revision from source.properties
+          echo "NDK_PATH=$NDK_PATH"
+          echo "NDK_VER=$VER"
+          if [ -z "$VER" ] || [ -z "$NDK_PATH" ]; then
+            echo "NDK tidak terdeteksi — hapus ndkVersion + ndk.dir biar AGP yang atur"
+            find . -maxdepth 6 \( -name 'build.gradle' -o -name 'build.gradle.kts' \) -print0 2>/dev/null | while IFS= read -r -d '' f; do
               sed -i -E '/ndkVersion/d' "$f" || true
-              echo "Removed ndkVersion lines in $f"
-            fi
-          done < <(find . -maxdepth 5 \( -name 'build.gradle' -o -name 'build.gradle.kts' \) 2>/dev/null)
-          # Pastikan local.properties punya ndk.dir
-          if [ -n "$NDK_PATH" ]; then
-            for d in . android app; do
-              [ -d "$d" ] || continue
-              LP="$d/local.properties"
-              if [ -f "$LP" ] || [ "$d" = "." ] || [ "$d" = "android" ]; then
-                touch "$LP" 2>/dev/null || true
-                grep -q '^ndk.dir=' "$LP" 2>/dev/null && sed -i "s|^ndk.dir=.*|ndk.dir=$NDK_PATH|" "$LP" || echo "ndk.dir=$NDK_PATH" >> "$LP"
-                if [ -n "${ANDROID_SDK_ROOT:-$ANDROID_HOME}" ]; then
-                  SDK="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
-                  grep -q '^sdk.dir=' "$LP" 2>/dev/null && sed -i "s|^sdk.dir=.*|sdk.dir=$SDK|" "$LP" || echo "sdk.dir=$SDK" >> "$LP"
-                fi
-              fi
             done
+            find . -maxdepth 4 -name 'local.properties' -print0 2>/dev/null | while IFS= read -r -d '' f; do
+              sed -i -E '/^ndk\.dir=/d' "$f" || true
+            done
+            exit 0
           fi
+
+          # 1) Hapus semua ndkVersion lama
+          find . -maxdepth 6 \( -name 'build.gradle' -o -name 'build.gradle.kts' \) -print0 2>/dev/null | while IFS= read -r -d '' f; do
+            sed -i -E '/ndkVersion/d' "$f" || true
+          done
+
+          # 2) Suntik ndkVersion yang match ke android { } di app module (prioritas)
+          inject_ndk() {
+            local f="$1"
+            [ -f "$f" ] || return 0
+            if grep -q 'android[[:space:]]*{' "$f"; then
+              # sisipkan setelah baris android {
+              awk -v ver="$VER" '
+                BEGIN{done=0}
+                /android[ 	]*\{/ && !done {
+                  print
+                  print "    ndkVersion \"" ver "\""
+                  done=1
+                  next
+                }
+                {print}
+              ' "$f" > "$f.__ndk" && mv "$f.__ndk" "$f"
+              echo "Injected ndkVersion $VER into $f"
+            fi
+          }
+
+          # cari app/build.gradle*
+          for cand in \
+            app/build.gradle app/build.gradle.kts \
+            android/app/build.gradle android/app/build.gradle.kts \
+            build.gradle build.gradle.kts; do
+            [ -f "$cand" ] && inject_ndk "$cand"
+          done
+          # juga file lain yang punya externalNativeBuild
+          find . -maxdepth 6 \( -name 'build.gradle' -o -name 'build.gradle.kts' \) 2>/dev/null | while read -r f; do
+            if grep -q 'externalNativeBuild\|ndk\.' "$f" 2>/dev/null; then
+              inject_ndk "$f"
+            fi
+          done
+
+          # 3) local.properties → ndk.dir + sdk.dir
+          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+          for d in . android; do
+            [ -d "$d" ] || continue
+            LP="$d/local.properties"
+            touch "$LP"
+            sed -i -E '/^ndk\.dir=/d' "$LP" || true
+            sed -i -E '/^sdk\.dir=/d' "$LP" || true
+            echo "ndk.dir=$NDK_PATH" >> "$LP"
+            [ -n "$SDK" ] && echo "sdk.dir=$SDK" >> "$LP"
+            echo "--- $LP ---"; cat "$LP"
+          done
+
+          # 4) gradle.properties: matikan kotlin stats (IsolationException) + config cache
+          for gp in gradle.properties android/gradle.properties; do
+            touch "$gp" 2>/dev/null || continue
+            grep -q 'kotlin.incremental' "$gp" 2>/dev/null || echo 'kotlin.incremental=false' >> "$gp"
+            grep -q 'org.gradle.configuration-cache' "$gp" 2>/dev/null || echo 'org.gradle.configuration-cache=false' >> "$gp"
+            grep -q 'kotlin.compiler.execution.strategy' "$gp" 2>/dev/null || echo 'kotlin.compiler.execution.strategy=in-process' >> "$gp"
+            # disable build reports / statistics that break isolation
+            grep -q 'kotlin.build.report.enable' "$gp" 2>/dev/null || echo 'kotlin.build.report.enable=false' >> "$gp"
+          done
+
+          echo "=== ndkVersion after patch ==="
+          grep -RIn 'ndkVersion' --include='*.gradle' --include='*.kts' . 2>/dev/null | head -20 || true
 
       - name: Setup Flutter
         if: ${{ env.PROJECT_TYPE == 'flutter' }}
@@ -312,9 +360,9 @@ jobs:
               } > local.properties
             fi
             if [ "$BUILD_TYPE" = "debug" ]; then
-              ./gradlew assembleDebug --stacktrace --no-daemon
+              ./gradlew assembleDebug --stacktrace --no-daemon --no-configuration-cache -Dkotlin.compiler.execution.strategy=in-process
             else
-              ./gradlew assembleRelease --stacktrace --no-daemon
+              ./gradlew assembleRelease --stacktrace --no-daemon --no-configuration-cache -Dkotlin.compiler.execution.strategy=in-process
             fi
             cd "$ORIG"
           }
