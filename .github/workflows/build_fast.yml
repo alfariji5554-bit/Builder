@@ -1,4 +1,4 @@
-name: Build APK (Fast)
+name: Build Flutter APK (Fast)
 
 on:
   workflow_dispatch:
@@ -67,7 +67,9 @@ jobs:
           set -e
           ROOT="${{ env.PROJECT_DIR }}"
           cd "$ROOT"
-          if [ ! -f "pubspec.yaml" ] && [ ! -f "gradlew" ] && [ ! -f "build.gradle" ] && [ ! -f "settings.gradle" ] && [ ! -f "build.gradle.kts" ] && [ ! -f "settings.gradle.kts" ]; then
+
+          # Naikkan root jika nested
+          if [ ! -f "pubspec.yaml" ] && [ ! -f "gradlew" ] && [ ! -f "settings.gradle" ] && [ ! -f "settings.gradle.kts" ]; then
             FOUND=$(find . -maxdepth 4 \( -name pubspec.yaml -o -name gradlew -o -name settings.gradle -o -name settings.gradle.kts \) | head -n 1)
             if [ -n "$FOUND" ]; then
               ROOT=$(dirname "$FOUND")
@@ -77,30 +79,78 @@ jobs:
               cd "$ROOT"
             fi
           fi
-          TYPE="unknown"
-          if [ -f "pubspec.yaml" ]; then
-            TYPE="flutter"
-          elif [ -f "android/app/build.gradle" ] || [ -f "android/app/build.gradle.kts" ] || [ -f "android/gradlew" ]; then
-            if [ -f "package.json" ] && grep -qi "react-native" package.json 2>/dev/null; then
-              TYPE="react-native"
-            else
-              TYPE="android-gradle"
-            fi
-          elif [ -f "gradlew" ] || [ -f "build.gradle" ] || [ -f "build.gradle.kts" ] || [ -f "settings.gradle" ] || [ -f "settings.gradle.kts" ]; then
-            TYPE="android-gradle"
-          elif find . -maxdepth 3 -name "CMakeLists.txt" 2>/dev/null | grep -q . && find . -maxdepth 4 -name "AndroidManifest.xml" 2>/dev/null | grep -q .; then
-            TYPE="android-ndk"
-          elif find . -maxdepth 4 -name "AndroidManifest.xml" 2>/dev/null | grep -q .; then
-            TYPE="android-gradle"
+
+          HAS_FLUTTER=0
+          HAS_CPP=0
+          HAS_KOTLIN=0
+          HAS_JAVA=0
+          HAS_GRADLE=0
+          HAS_RN=0
+
+          [ -f "pubspec.yaml" ] && HAS_FLUTTER=1
+          if find . -maxdepth 6 \( -name "CMakeLists.txt" -o -name "*.cpp" -o -name "*.cc" -o -name "*.cxx" -o -name "*.c" \) 2>/dev/null | grep -q .; then
+            HAS_CPP=1
           fi
+          if find . -maxdepth 8 -name "*.kt" 2>/dev/null | grep -q .; then
+            HAS_KOTLIN=1
+          fi
+          if find . -maxdepth 8 -name "*.java" 2>/dev/null | grep -q .; then
+            HAS_JAVA=1
+          fi
+          if [ -f "gradlew" ] || [ -f "android/gradlew" ] || [ -f "settings.gradle" ] || [ -f "android/settings.gradle" ] || [ -f "settings.gradle.kts" ] || [ -f "android/settings.gradle.kts" ]; then
+            HAS_GRADLE=1
+          fi
+          if [ -f "package.json" ] && grep -qi "react-native" package.json 2>/dev/null; then
+            HAS_RN=1
+          fi
+
+          # Primary build driver
+          TYPE="unknown"
+          if [ "$HAS_FLUTTER" -eq 1 ]; then
+            TYPE="flutter"
+          elif [ "$HAS_RN" -eq 1 ]; then
+            TYPE="react-native"
+          elif [ "$HAS_GRADLE" -eq 1 ]; then
+            TYPE="android-gradle"
+          elif [ "$HAS_CPP" -eq 1 ]; then
+            TYPE="android-ndk"
+          fi
+
+          # NDK needed for pure NDK, gradle+cpp, atau flutter hybrid C++
+          NEED_NDK=0
+          if [ "$HAS_CPP" -eq 1 ]; then NEED_NDK=1; fi
+          if [ "$TYPE" = "android-ndk" ] || [ "$TYPE" = "android-gradle" ]; then NEED_NDK=1; fi
+
+          MIX=""
+          [ "$HAS_FLUTTER" -eq 1 ] && MIX="${MIX}Flutter "
+          [ "$HAS_KOTLIN" -eq 1 ] && MIX="${MIX}Kotlin "
+          [ "$HAS_JAVA" -eq 1 ] && MIX="${MIX}Java "
+          [ "$HAS_CPP" -eq 1 ] && MIX="${MIX}C/C++ "
+          [ "$HAS_RN" -eq 1 ] && MIX="${MIX}ReactNative "
+          MIX=$(echo "$MIX" | xargs)
+
           echo "PROJECT_TYPE=$TYPE" >> $GITHUB_ENV
-          echo "Detected: $TYPE"
+          echo "NEED_NDK=$NEED_NDK" >> $GITHUB_ENV
+          echo "HAS_CPP=$HAS_CPP" >> $GITHUB_ENV
+          echo "HAS_KOTLIN=$HAS_KOTLIN" >> $GITHUB_ENV
+          echo "HAS_JAVA=$HAS_JAVA" >> $GITHUB_ENV
+          echo "Detected primary: $TYPE"
+          echo "Languages: ${MIX:-unknown}"
+          echo "NEED_NDK=$NEED_NDK HAS_CPP=$HAS_CPP"
 
       - name: Setup Java
         uses: actions/setup-java@v4
         with:
           distribution: "temurin"
           java-version: "17"
+
+      - name: Setup NDK (C/C++)
+        if: ${{ env.NEED_NDK == '1' }}
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r27b
+          add-to-path: true
+        continue-on-error: true
 
       - name: Setup Flutter
         if: ${{ env.PROJECT_TYPE == 'flutter' }}
@@ -109,14 +159,6 @@ jobs:
           flutter-version: "3.41.9"
           channel: "stable"
           cache: true
-
-      - name: Setup NDK (C/C++)
-        if: ${{ env.PROJECT_TYPE == 'android-ndk' || env.PROJECT_TYPE == 'android-gradle' }}
-        uses: nttld/setup-ndk@v1
-        with:
-          ndk-version: r26d
-          add-to-path: true
-        continue-on-error: true
 
       - name: Get dependencies
         working-directory: ${{ env.PROJECT_DIR }}
@@ -136,7 +178,7 @@ jobs:
           TYPE="${{ env.PROJECT_TYPE }}"
           BUILD_TYPE="${{ github.event.inputs.build_type }}"
           if [ "$BUILD_TYPE" != "debug" ]; then BUILD_TYPE="release"; fi
-          echo "Fast build type=$TYPE mode=$BUILD_TYPE"
+          echo "Fast build primary=$TYPE mode=$BUILD_TYPE NEED_NDK=${{ env.NEED_NDK }} CPP=${{ env.HAS_CPP }} KT=${{ env.HAS_KOTLIN }}"
 
           build_gradle() {
             local DIR="$1"
@@ -154,7 +196,12 @@ jobs:
           }
 
           if [ "$TYPE" = "flutter" ]; then
-            flutter build apk --$BUILD_TYPE --target-platform android-arm,android-arm64
+            # Hybrid Flutter+C+++Kotlin: jangan batasi ABI agar sesuai cmake abiFilters project
+            if [ "${{ env.HAS_CPP }}" = "1" ]; then
+              flutter build apk --$BUILD_TYPE
+            else
+              flutter build apk --$BUILD_TYPE --target-platform android-arm,android-arm64
+            fi
           elif [ "$TYPE" = "react-native" ]; then
             if [ -d android ]; then build_gradle android; else build_gradle .; fi
           elif [ "$TYPE" = "android-gradle" ] || [ "$TYPE" = "android-ndk" ]; then
@@ -166,7 +213,7 @@ jobs:
           else
             if [ -f pubspec.yaml ]; then
               flutter pub get || true
-              flutter build apk --$BUILD_TYPE --target-platform android-arm,android-arm64
+              flutter build apk --$BUILD_TYPE
             else
               build_gradle . || build_gradle android
             fi
