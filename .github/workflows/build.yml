@@ -1,4 +1,4 @@
-name: Build Flutter APK
+name: Build Apk
 
 on:
   workflow_dispatch:
@@ -21,10 +21,10 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
-    
+
     steps:
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -35,51 +35,82 @@ jobs:
         run: |
           echo "=== Downloading ZIP ==="
           echo "URL: ${{ github.event.inputs.zip_url }}"
-
           curl -L \
             -H "Authorization: Bearer ${{ secrets.GH_TOKEN }}" \
             -H "Accept: application/octet-stream" \
             "${{ github.event.inputs.zip_url }}" \
             -o project.zip \
-            -w "\n=== HTTP Status: %{http_code} ===\n=== Final URL: %{url_effective} ===\n"
-
-          echo ""
-          echo "=== File Info ==="
+            -w "\n=== HTTP Status: %{http_code} ===\n"
           ls -lh project.zip
-          echo ""
-          echo "=== File Type ==="
           file project.zip
-          echo ""
-          echo "=== First Bytes ==="
-          xxd project.zip | head -2
 
       - name: Extract ZIP
         run: |
           echo "=== Validating ZIP ==="
           if ! unzip -t project.zip > /dev/null 2>&1; then
-            echo "❌ File bukan ZIP valid!"
-            echo ""
-            echo "=== Isi file ==="
-            cat project.zip
+            echo "File bukan ZIP valid!"
             exit 1
           fi
-          echo "✅ ZIP valid"
-
-          echo ""
-          echo "=== Extracting ZIP ==="
+          echo "ZIP valid"
           unzip -q project.zip -d project_raw
-
-          echo ""
-          echo "=== Mengunci Project Dir ==="
           SUB_DIR_COUNT=$(find project_raw -maxdepth 1 -mindepth 1 -type d | wc -l)
           FILE_COUNT=$(find project_raw -maxdepth 1 -mindepth 1 -type f | wc -l)
-          
           if [ "$SUB_DIR_COUNT" -eq 1 ] && [ "$FILE_COUNT" -eq 0 ]; then
             PROJECT_DIR=$(find project_raw -maxdepth 1 -mindepth 1 -type d | head -n 1)
           else
             PROJECT_DIR="project_raw"
           fi
           echo "PROJECT_DIR=$PROJECT_DIR" >> $GITHUB_ENV
+          echo "Project dir: $PROJECT_DIR"
+
+      - name: Detect project type
+        run: |
+          set -e
+          ROOT="${{ env.PROJECT_DIR }}"
+          cd "$ROOT"
+          # Cari root yang benar (kadang nested)
+          if [ ! -f "pubspec.yaml" ] && [ ! -f "gradlew" ] && [ ! -f "build.gradle" ] && [ ! -f "settings.gradle" ] && [ ! -f "build.gradle.kts" ] && [ ! -f "settings.gradle.kts" ]; then
+            FOUND=$(find . -maxdepth 4 \( -name pubspec.yaml -o -name gradlew -o -name settings.gradle -o -name settings.gradle.kts \) | head -n 1)
+            if [ -n "$FOUND" ]; then
+              ROOT=$(dirname "$FOUND")
+              # jika file di android/, naik ke parent untuk RN/flutter
+              BN=$(basename "$ROOT")
+              if [ "$BN" = "android" ]; then
+                ROOT=$(dirname "$ROOT")
+              fi
+              echo "Nested root: $ROOT"
+              echo "PROJECT_DIR=$ROOT" >> $GITHUB_ENV
+              cd "$ROOT"
+            fi
+          fi
+
+          TYPE="unknown"
+          if [ -f "pubspec.yaml" ] && grep -qiE 'flutter:|sdk:\s*flutter' pubspec.yaml 2>/dev/null; then
+            TYPE="flutter"
+          elif [ -f "pubspec.yaml" ]; then
+            TYPE="flutter"
+          elif [ -f "android/app/build.gradle" ] || [ -f "android/app/build.gradle.kts" ] || [ -f "android/gradlew" ]; then
+            # React Native / Cordova / Capacitor / hybrid
+            if [ -f "package.json" ] && grep -qi "react-native" package.json 2>/dev/null; then
+              TYPE="react-native"
+            elif [ -f "config.xml" ] || [ -d "platforms/android" ]; then
+              TYPE="cordova"
+            else
+              TYPE="android-gradle"
+            fi
+          elif [ -f "gradlew" ] || [ -f "build.gradle" ] || [ -f "build.gradle.kts" ] || [ -f "settings.gradle" ] || [ -f "settings.gradle.kts" ]; then
+            TYPE="android-gradle"
+          elif find . -maxdepth 3 -name "CMakeLists.txt" | grep -q . && find . -maxdepth 4 -name "AndroidManifest.xml" | grep -q .; then
+            TYPE="android-ndk"
+          elif find . -maxdepth 4 -name "AndroidManifest.xml" | grep -q .; then
+            TYPE="android-gradle"
+          else
+            TYPE="unknown"
+          fi
+
+          echo "PROJECT_TYPE=$TYPE" >> $GITHUB_ENV
+          echo "Detected project type: $TYPE"
+          ls -la | head -30
 
       - name: Setup Java
         uses: actions/setup-java@v4
@@ -88,13 +119,24 @@ jobs:
           java-version: "17"
 
       - name: Setup Flutter
+        if: ${{ env.PROJECT_TYPE == 'flutter' }}
         uses: subosito/flutter-action@main
         with:
           flutter-version: "3.41.9"
           channel: "stable"
           cache: true
 
+      - name: Setup NDK (C/C++)
+        if: ${{ env.PROJECT_TYPE == 'android-ndk' || env.PROJECT_TYPE == 'android-gradle' }}
+        uses: nttld/setup-ndk@v1
+        id: setup-ndk
+        with:
+          ndk-version: r26d
+          add-to-path: true
+        continue-on-error: true
+
       - name: Analyze Project Code
+        if: ${{ env.PROJECT_TYPE == 'flutter' }}
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
           if [ -f "pubspec.yaml" ]; then
@@ -105,7 +147,7 @@ jobs:
             rm -f analyze_report.txt
           else
             echo "[RESULT_ANALYZE]"
-            echo "❌ pubspec.yaml tidak ditemukan."
+            echo "pubspec.yaml tidak ditemukan."
             echo "[END_RESULT_ANALYZE]"
           fi
 
@@ -116,32 +158,84 @@ jobs:
       - name: Get dependencies
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
-          if [ -f "pubspec.yaml" ]; then
-            timeout 120s flutter pub get || echo "⚠️ Lanjut..."
+          set -e
+          TYPE="${{ env.PROJECT_TYPE }}"
+          if [ "$TYPE" = "flutter" ]; then
+            timeout 120s flutter pub get || echo "Lanjut..."
+          elif [ "$TYPE" = "react-native" ]; then
+            if [ -f package.json ]; then npm install --legacy-peer-deps || yarn install || true; fi
+            if [ -d android ]; then
+              cd android
+              chmod +x gradlew 2>/dev/null || true
+            fi
+          else
+            echo "Skip pub get for type=$TYPE"
           fi
 
       - name: Build APK
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
-          if [ -f "pubspec.yaml" ]; then
-            flutter build apk --${{ github.event.inputs.build_type }}
-          else
-            GRADLE_PATH=$(find . -name "gradlew" | head -n 1)
-            GRADLE_DIR=$(dirname "$GRADLE_PATH")
-            cd "$GRADLE_DIR" && chmod +x gradlew
-            if [ "${{ github.event.inputs.build_type }}" = "debug" ]; then
-              ./gradlew assembleDebug
+          set -e
+          TYPE="${{ env.PROJECT_TYPE }}"
+          BUILD_TYPE="${{ github.event.inputs.build_type }}"
+          if [ "$BUILD_TYPE" != "debug" ]; then BUILD_TYPE="release"; fi
+          echo "Building type=$TYPE mode=$BUILD_TYPE"
+
+          build_gradle() {
+            local DIR="$1"
+            cd "$DIR"
+            if [ ! -f "./gradlew" ]; then
+              G=$(find . -maxdepth 3 -name gradlew | head -n 1)
+              if [ -n "$G" ]; then
+                cd "$(dirname "$G")"
+              else
+                echo "gradlew tidak ditemukan di $DIR"
+                return 1
+              fi
+            fi
+            chmod +x ./gradlew
+            if [ "$BUILD_TYPE" = "debug" ]; then
+              ./gradlew assembleDebug --stacktrace
             else
-              ./gradlew assembleRelease
+              ./gradlew assembleRelease --stacktrace
+            fi
+          }
+
+          if [ "$TYPE" = "flutter" ]; then
+            flutter build apk --$BUILD_TYPE
+          elif [ "$TYPE" = "react-native" ]; then
+            if [ -d android ]; then build_gradle android; else build_gradle .; fi
+          elif [ "$TYPE" = "cordova" ]; then
+            if [ -d platforms/android ]; then build_gradle platforms/android; elif [ -d android ]; then build_gradle android; else build_gradle .; fi
+          elif [ "$TYPE" = "android-gradle" ] || [ "$TYPE" = "android-ndk" ]; then
+            if [ -d android ] && [ -f android/gradlew -o -f android/build.gradle -o -f android/build.gradle.kts ]; then
+              build_gradle android
+            else
+              build_gradle .
+            fi
+          else
+            # Fallback: coba flutter lalu gradle
+            if [ -f pubspec.yaml ]; then
+              flutter pub get || true
+              flutter build apk --$BUILD_TYPE
+            else
+              build_gradle . || build_gradle android
             fi
           fi
 
       - name: Check APK Output
         run: |
-          APK_FOUND=$(find $GITHUB_WORKSPACE -name "*.apk" | head -n 1)
+          set -e
+          APK_FOUND=$(find "$GITHUB_WORKSPACE" -type f -name "*.apk" | head -n 1)
+          if [ -z "$APK_FOUND" ]; then
+            echo "APK tidak ditemukan"
+            find "$GITHUB_WORKSPACE" -name "*.apk" || true
+            exit 1
+          fi
           APK_PATH=$(echo "$APK_FOUND" | sed "s|$GITHUB_WORKSPACE/||")
           echo "PROJECT_DIR=$GITHUB_WORKSPACE" >> $GITHUB_ENV
           echo "APK_PATH=$APK_PATH" >> $GITHUB_ENV
+          ls -lh "$APK_FOUND"
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
