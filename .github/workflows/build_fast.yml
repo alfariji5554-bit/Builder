@@ -38,6 +38,7 @@ jobs:
       - name: Download ZIP project
         run: |
           set -e
+          cd "${GITHUB_WORKSPACE}"
           curl -L --retry 3 --retry-delay 2 \
             -H "Authorization: Bearer ${{ secrets.GH_TOKEN }}" \
             -H "Accept: application/octet-stream" \
@@ -48,10 +49,12 @@ jobs:
       - name: Extract ZIP
         run: |
           set -e
+          cd "${GITHUB_WORKSPACE}"
           if ! unzip -t project.zip >/dev/null 2>&1; then
             echo "ZIP tidak valid"
             exit 1
           fi
+          rm -rf project_raw
           unzip -q project.zip -d project_raw
           SUB=$(find project_raw -maxdepth 1 -mindepth 1 -type d | wc -l)
           FILES=$(find project_raw -maxdepth 1 -mindepth 1 -type f | wc -l)
@@ -60,64 +63,87 @@ jobs:
           else
             PROJECT_DIR="project_raw"
           fi
-          echo "PROJECT_DIR=$PROJECT_DIR" >> $GITHUB_ENV
+          echo "PROJECT_DIR=${PROJECT_DIR}" >> "$GITHUB_ENV"
+          echo "Extracted to: ${PROJECT_DIR}"
+          ls -la project_raw | head -20
 
       - name: Detect project type
         run: |
           set -e
+          cd "${GITHUB_WORKSPACE}"
+          echo "Workspace: ${GITHUB_WORKSPACE}"
+          ls -la
+
+          # Ambil PROJECT_DIR dari step Extract (relatif ke workspace)
           ROOT="${{ env.PROJECT_DIR }}"
-          cd "$GITHUB_WORKSPACE/$ROOT" 2>/dev/null || cd "$ROOT" || cd "${{ env.PROJECT_DIR }}"
+          # Buang prefix absolut kalau ada
+          ROOT="${ROOT#${GITHUB_WORKSPACE}/}"
+          ROOT="${ROOT#/}"
 
-          # Resolve real project root
-          resolve_root() {
-            local base="$1"
-            cd "$base" || return 1
-            if [ -f pubspec.yaml ] || [ -f gradlew ] || [ -f settings.gradle ] || [ -f settings.gradle.kts ] || [ -f build.gradle ] || [ -f build.gradle.kts ]; then
-              pwd
-              return 0
+          if [ -n "$ROOT" ] && [ -d "${GITHUB_WORKSPACE}/${ROOT}" ]; then
+            cd "${GITHUB_WORKSPACE}/${ROOT}"
+          elif [ -n "$ROOT" ] && [ -d "$ROOT" ]; then
+            cd "$ROOT"
+          elif [ -d project_raw ]; then
+            # Fallback: cari lagi di project_raw
+            SUB=$(find project_raw -maxdepth 1 -mindepth 1 -type d 2>/dev/null | head -n 1)
+            if [ -n "$SUB" ] && [ -d "$SUB" ]; then
+              cd "$SUB"
+            else
+              cd project_raw
             fi
-            local f
-            f=$(find . -maxdepth 5 \( -name pubspec.yaml -o -name settings.gradle -o -name settings.gradle.kts -o -name gradlew \) 2>/dev/null | head -n 1)
-            if [ -n "$f" ]; then
-              local d
-              d=$(dirname "$f")
-              # android/ subfolder → parent may be RN/Flutter
-              if [ "$(basename "$d")" = "android" ] && [ -f "$(dirname "$d")/pubspec.yaml" -o -f "$(dirname "$d")/package.json" ]; then
-                d=$(dirname "$d")
+          else
+            echo "Project root tidak ditemukan"
+            find . -maxdepth 3 -type d | head -40
+            exit 1
+          fi
+
+          # Naikkan ke root project yang benar (pubspec/gradle)
+          climb=0
+          while [ $climb -lt 5 ]; do
+            if [ -f pubspec.yaml ] || [ -f settings.gradle ] || [ -f settings.gradle.kts ] || [ -f gradlew ] || [ -f build.gradle ] || [ -f build.gradle.kts ]; then
+              break
+            fi
+            FOUND=$(find . -maxdepth 4 \( -name pubspec.yaml -o -name settings.gradle -o -name settings.gradle.kts -o -name gradlew \) 2>/dev/null | head -n 1 || true)
+            if [ -z "$FOUND" ]; then
+              break
+            fi
+            DIR=$(dirname "$FOUND")
+            BN=$(basename "$DIR")
+            if [ "$BN" = "android" ]; then
+              # parent mungkin Flutter/RN
+              PARENT=$(dirname "$DIR")
+              if [ -f "$PARENT/pubspec.yaml" ] || [ -f "$PARENT/package.json" ]; then
+                DIR="$PARENT"
               fi
-              cd "$d" && pwd
-              return 0
             fi
-            # Manifest only
-            f=$(find . -maxdepth 6 -name AndroidManifest.xml 2>/dev/null | head -n 1)
-            if [ -n "$f" ]; then
-              # climb until gradle or stop at app/
-              local d=$(dirname "$f")
-              for i in 1 2 3 4 5; do
-                d=$(dirname "$d")
-                [ -f "$d/settings.gradle" -o -f "$d/settings.gradle.kts" -o -f "$d/gradlew" -o -f "$d/pubspec.yaml" ] && { cd "$d" && pwd; return 0; }
-              done
-            fi
-            pwd
-          }
+            cd "$DIR"
+            climb=$((climb+1))
+          done
 
-          ROOT=$(resolve_root "${{ env.PROJECT_DIR }}")
-          echo "PROJECT_DIR=$ROOT" >> $GITHUB_ENV
-          cd "$ROOT"
-          echo "Root: $ROOT"
+          ROOT=$(pwd)
+          echo "PROJECT_DIR=$ROOT" >> "$GITHUB_ENV"
+          echo "Resolved root: $ROOT"
+          ls -la | head -25
 
           HAS_FLUTTER=0; HAS_CPP=0; HAS_KOTLIN=0; HAS_JAVA=0; HAS_GRADLE=0; HAS_RN=0; HAS_CMAKE=0; HAS_MANIFEST=0
 
-          [ -f pubspec.yaml ] && grep -qiE 'flutter:|sdk:[[:space:]]*flutter' pubspec.yaml 2>/dev/null && HAS_FLUTTER=1
-          [ -f pubspec.yaml ] && [ "$HAS_FLUTTER" -eq 0 ] && grep -qi flutter pubspec.yaml 2>/dev/null && HAS_FLUTTER=1
-          [ -f pubspec.yaml ] && [ -d lib ] && HAS_FLUTTER=1
+          if [ -f pubspec.yaml ]; then
+            if grep -qiE 'flutter:|sdk:[[:space:]]*flutter' pubspec.yaml 2>/dev/null; then
+              HAS_FLUTTER=1
+            elif [ -d lib ]; then
+              HAS_FLUTTER=1
+            else
+              HAS_FLUTTER=1
+            fi
+          fi
 
-          if find . -maxdepth 8 \( -name CMakeLists.txt \) 2>/dev/null | grep -q .; then HAS_CMAKE=1; HAS_CPP=1; fi
-          if find . -maxdepth 8 \( -name '*.cpp' -o -name '*.cc' -o -name '*.cxx' -o -name '*.c' -o -name '*.h' -o -name '*.hpp' \) 2>/dev/null | grep -q .; then HAS_CPP=1; fi
+          if find . -maxdepth 8 -name CMakeLists.txt 2>/dev/null | grep -q .; then HAS_CMAKE=1; HAS_CPP=1; fi
+          if find . -maxdepth 8 \( -name '*.cpp' -o -name '*.cc' -o -name '*.cxx' -o -name '*.c' \) 2>/dev/null | grep -q .; then HAS_CPP=1; fi
           if find . -maxdepth 10 -name '*.kt' 2>/dev/null | grep -q .; then HAS_KOTLIN=1; fi
           if find . -maxdepth 10 -name '*.java' 2>/dev/null | grep -q .; then HAS_JAVA=1; fi
           if find . -maxdepth 6 -name AndroidManifest.xml 2>/dev/null | grep -q .; then HAS_MANIFEST=1; fi
-          if [ -f gradlew ] || [ -f android/gradlew ] || [ -f settings.gradle ] || [ -f android/settings.gradle ] || [ -f settings.gradle.kts ] || [ -f android/settings.gradle.kts ] || [ -f build.gradle ] || [ -f android/build.gradle ] || [ -f build.gradle.kts ]; then
+          if [ -f gradlew ] || [ -f android/gradlew ] || [ -f settings.gradle ] || [ -f android/settings.gradle ] || [ -f settings.gradle.kts ] || [ -f android/settings.gradle.kts ] || [ -f build.gradle ] || [ -f android/build.gradle ] || [ -f build.gradle.kts ] || [ -f android/build.gradle.kts ]; then
             HAS_GRADLE=1
           fi
           if [ -f package.json ] && grep -qi react-native package.json 2>/dev/null; then HAS_RN=1; fi
@@ -133,23 +159,14 @@ jobs:
           NEED_NDK=0
           [ "$HAS_CPP" -eq 1 ] && NEED_NDK=1
           [ "$HAS_CMAKE" -eq 1 ] && NEED_NDK=1
-          [ "$TYPE" = android-ndk ] && NEED_NDK=1
-
-          # Read ndkVersion from gradle if present
-          NDK_VER=""
-          for g in android/app/build.gradle android/app/build.gradle.kts app/build.gradle app/build.gradle.kts build.gradle build.gradle.kts; do
-            if [ -f "$g" ]; then
-              NDK_VER=$(grep -oE 'ndkVersion[[:space:]]*[\"'\'']?[0-9]+\.[0-9]+\.[0-9]+' "$g" 2>/dev/null | head -1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' || true)
-              [ -n "$NDK_VER" ] && break
-            fi
-          done
+          [ "$TYPE" = "android-ndk" ] && NEED_NDK=1
 
           MIX=""
-          [ $HAS_FLUTTER -eq 1 ] && MIX="$MIX Flutter"
-          [ $HAS_KOTLIN -eq 1 ] && MIX="$MIX Kotlin"
-          [ $HAS_JAVA -eq 1 ] && MIX="$MIX Java"
-          [ $HAS_CPP -eq 1 ] && MIX="$MIX C/C++"
-          [ $HAS_RN -eq 1 ] && MIX="$MIX ReactNative"
+          [ "$HAS_FLUTTER" -eq 1 ] && MIX="$MIX Flutter"
+          [ "$HAS_KOTLIN" -eq 1 ] && MIX="$MIX Kotlin"
+          [ "$HAS_JAVA" -eq 1 ] && MIX="$MIX Java"
+          [ "$HAS_CPP" -eq 1 ] && MIX="$MIX C/C++"
+          [ "$HAS_RN" -eq 1 ] && MIX="$MIX ReactNative"
           MIX=$(echo $MIX)
 
           {
@@ -161,14 +178,12 @@ jobs:
             echo "HAS_JAVA=$HAS_JAVA"
             echo "HAS_FLUTTER=$HAS_FLUTTER"
             echo "HAS_GRADLE=$HAS_GRADLE"
-            echo "PROJECT_NDK_VERSION=$NDK_VER"
-          } >> $GITHUB_ENV
+          } >> "$GITHUB_ENV"
 
           echo "================================"
           echo "Primary driver : $TYPE"
           echo "Languages      : ${MIX:-unknown}"
           echo "NEED_NDK       : $NEED_NDK"
-          echo "ndkVersion     : ${NDK_VER:-auto}"
           echo "================================"
 
       - name: Setup Java
@@ -194,8 +209,8 @@ jobs:
         if: ${{ env.NEED_NDK == '1' }}
         run: |
           if [ -n "${{ steps.setup-ndk.outputs.ndk-path }}" ]; then
-            echo "ANDROID_NDK_HOME=${{ steps.setup-ndk.outputs.ndk-path }}" >> $GITHUB_ENV
-            echo "ANDROID_NDK_ROOT=${{ steps.setup-ndk.outputs.ndk-path }}" >> $GITHUB_ENV
+            echo "ANDROID_NDK_HOME=${{ steps.setup-ndk.outputs.ndk-path }}" >> "$GITHUB_ENV"
+            echo "ANDROID_NDK_ROOT=${{ steps.setup-ndk.outputs.ndk-path }}" >> "$GITHUB_ENV"
             echo "NDK: ${{ steps.setup-ndk.outputs.ndk-path }}"
           fi
 
@@ -239,25 +254,18 @@ jobs:
               if [ -n "$G" ]; then
                 cd "$(dirname "$G")"
               else
-                echo "gradlew tidak ada — coba generate wrapper"
-                if command -v gradle >/dev/null 2>&1; then
-                  gradle wrapper --gradle-version 8.7 || true
-                fi
-                if [ ! -f ./gradlew ]; then
-                  echo "FATAL: gradlew missing in $DIR"
-                  cd "$ORIG"
-                  return 1
-                fi
+                echo "gradlew tidak ada"
+                cd "$ORIG"
+                return 1
               fi
             fi
             chmod +x ./gradlew
-            # local.properties SDK/NDK
-            if [ -n "$ANDROID_HOME" ] || [ -n "$ANDROID_SDK_ROOT" ]; then
+            if [ -n "${ANDROID_SDK_ROOT:-$ANDROID_HOME}" ]; then
               SDK="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
               {
                 echo "sdk.dir=$SDK"
-                [ -n "$ANDROID_NDK_HOME" ] && echo "ndk.dir=$ANDROID_NDK_HOME"
-                [ -n "$ANDROID_NDK_ROOT" ] && echo "ndk.dir=$ANDROID_NDK_ROOT"
+                [ -n "${ANDROID_NDK_HOME:-}" ] && echo "ndk.dir=$ANDROID_NDK_HOME"
+                [ -n "${ANDROID_NDK_ROOT:-}" ] && echo "ndk.dir=$ANDROID_NDK_ROOT"
               } > local.properties
             fi
             if [ "$BUILD_TYPE" = "debug" ]; then
@@ -269,7 +277,6 @@ jobs:
           }
 
           if [ "$TYPE" = "flutter" ]; then
-            # Hybrid C++: jangan force --target-platform agar abiFilters CMake/Gradle project dihormati
             if [ "${{ env.HAS_CPP }}" = "1" ]; then
               flutter build apk --$BUILD_TYPE
             else
@@ -301,7 +308,7 @@ jobs:
           mkdir -p "$GITHUB_WORKSPACE/apk_out"
           cp -f "$APK_FOUND" "$GITHUB_WORKSPACE/apk_out/app.apk"
           SIZE=$(stat -c%s "$GITHUB_WORKSPACE/apk_out/app.apk")
-          echo "APK_SIZE=$SIZE" >> $GITHUB_ENV
+          echo "APK_SIZE=$SIZE" >> "$GITHUB_ENV"
           ls -lh "$GITHUB_WORKSPACE/apk_out/app.apk"
           file "$GITHUB_WORKSPACE/apk_out/app.apk"
 
