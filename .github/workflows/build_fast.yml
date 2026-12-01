@@ -1,10 +1,10 @@
-name: Build Flutter APK (Fast)
+name: Build APK (Fast)
 
 on:
   workflow_dispatch:
     inputs:
       zip_url:
-        description: "URL download ZIP project Flutter"
+        description: "URL download ZIP project"
         required: true
       tag:
         description: "Tag build"
@@ -25,7 +25,7 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     env:
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
 
@@ -62,6 +62,40 @@ jobs:
           fi
           echo "PROJECT_DIR=$PROJECT_DIR" >> $GITHUB_ENV
 
+      - name: Detect project type
+        run: |
+          set -e
+          ROOT="${{ env.PROJECT_DIR }}"
+          cd "$ROOT"
+          if [ ! -f "pubspec.yaml" ] && [ ! -f "gradlew" ] && [ ! -f "build.gradle" ] && [ ! -f "settings.gradle" ] && [ ! -f "build.gradle.kts" ] && [ ! -f "settings.gradle.kts" ]; then
+            FOUND=$(find . -maxdepth 4 \( -name pubspec.yaml -o -name gradlew -o -name settings.gradle -o -name settings.gradle.kts \) | head -n 1)
+            if [ -n "$FOUND" ]; then
+              ROOT=$(dirname "$FOUND")
+              BN=$(basename "$ROOT")
+              if [ "$BN" = "android" ]; then ROOT=$(dirname "$ROOT"); fi
+              echo "PROJECT_DIR=$ROOT" >> $GITHUB_ENV
+              cd "$ROOT"
+            fi
+          fi
+          TYPE="unknown"
+          if [ -f "pubspec.yaml" ]; then
+            TYPE="flutter"
+          elif [ -f "android/app/build.gradle" ] || [ -f "android/app/build.gradle.kts" ] || [ -f "android/gradlew" ]; then
+            if [ -f "package.json" ] && grep -qi "react-native" package.json 2>/dev/null; then
+              TYPE="react-native"
+            else
+              TYPE="android-gradle"
+            fi
+          elif [ -f "gradlew" ] || [ -f "build.gradle" ] || [ -f "build.gradle.kts" ] || [ -f "settings.gradle" ] || [ -f "settings.gradle.kts" ]; then
+            TYPE="android-gradle"
+          elif find . -maxdepth 3 -name "CMakeLists.txt" 2>/dev/null | grep -q . && find . -maxdepth 4 -name "AndroidManifest.xml" 2>/dev/null | grep -q .; then
+            TYPE="android-ndk"
+          elif find . -maxdepth 4 -name "AndroidManifest.xml" 2>/dev/null | grep -q .; then
+            TYPE="android-gradle"
+          fi
+          echo "PROJECT_TYPE=$TYPE" >> $GITHUB_ENV
+          echo "Detected: $TYPE"
+
       - name: Setup Java
         uses: actions/setup-java@v4
         with:
@@ -69,26 +103,74 @@ jobs:
           java-version: "17"
 
       - name: Setup Flutter
+        if: ${{ env.PROJECT_TYPE == 'flutter' }}
         uses: subosito/flutter-action@main
         with:
           flutter-version: "3.41.9"
           channel: "stable"
           cache: true
 
+      - name: Setup NDK (C/C++)
+        if: ${{ env.PROJECT_TYPE == 'android-ndk' || env.PROJECT_TYPE == 'android-gradle' }}
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r26d
+          add-to-path: true
+        continue-on-error: true
+
       - name: Get dependencies
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
           set -e
-          test -f pubspec.yaml
-          flutter pub get
+          TYPE="${{ env.PROJECT_TYPE }}"
+          if [ "$TYPE" = "flutter" ]; then
+            flutter pub get
+          elif [ "$TYPE" = "react-native" ] && [ -f package.json ]; then
+            npm install --legacy-peer-deps || yarn install || true
+          fi
 
       - name: Build APK (Fast)
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
           set -e
+          TYPE="${{ env.PROJECT_TYPE }}"
           BUILD_TYPE="${{ github.event.inputs.build_type }}"
           if [ "$BUILD_TYPE" != "debug" ]; then BUILD_TYPE="release"; fi
-          flutter build apk --$BUILD_TYPE --target-platform android-arm,android-arm64
+          echo "Fast build type=$TYPE mode=$BUILD_TYPE"
+
+          build_gradle() {
+            local DIR="$1"
+            cd "$DIR"
+            if [ ! -f "./gradlew" ]; then
+              G=$(find . -maxdepth 3 -name gradlew | head -n 1)
+              if [ -n "$G" ]; then cd "$(dirname "$G")"; else echo "gradlew missing"; return 1; fi
+            fi
+            chmod +x ./gradlew
+            if [ "$BUILD_TYPE" = "debug" ]; then
+              ./gradlew assembleDebug --stacktrace
+            else
+              ./gradlew assembleRelease --stacktrace
+            fi
+          }
+
+          if [ "$TYPE" = "flutter" ]; then
+            flutter build apk --$BUILD_TYPE --target-platform android-arm,android-arm64
+          elif [ "$TYPE" = "react-native" ]; then
+            if [ -d android ]; then build_gradle android; else build_gradle .; fi
+          elif [ "$TYPE" = "android-gradle" ] || [ "$TYPE" = "android-ndk" ]; then
+            if [ -d android ] && { [ -f android/gradlew ] || [ -f android/build.gradle ] || [ -f android/build.gradle.kts ]; }; then
+              build_gradle android
+            else
+              build_gradle .
+            fi
+          else
+            if [ -f pubspec.yaml ]; then
+              flutter pub get || true
+              flutter build apk --$BUILD_TYPE --target-platform android-arm,android-arm64
+            else
+              build_gradle . || build_gradle android
+            fi
+          fi
 
       - name: Locate APK
         run: |
@@ -118,7 +200,6 @@ jobs:
           TAG="${{ github.event.inputs.tag }}"
           gh release upload "$TAG" "apk_out/app.apk" --repo "${{ github.repository }}" --clobber || echo "release upload skip"
 
-      # JANGAN gagalkan job kalau send gagal — APK sudah jadi, bot yang fallback
       - name: Send APK to Telegram
         continue-on-error: true
         env:
@@ -165,7 +246,6 @@ jobs:
           if [ -n "$TG_API_ID" ] && [ -n "$TG_API_HASH" ] && [ -n "$TG_SESSION" ]; then
             echo "Coba Telethon (MTProto) untuk file besar..."
             pip install -q telethon
-            # Tulis script tanpa base64 (aman YAML + shell)
             printf '%s\n' \
               'import asyncio, os' \
               'from telethon import TelegramClient' \
