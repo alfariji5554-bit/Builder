@@ -223,13 +223,12 @@ jobs:
           NDK_PATH="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}"
           VER=""
           if [ -n "$NDK_PATH" ] && [ -f "$NDK_PATH/source.properties" ]; then
-            VER=$(grep -E '^Pkg\.Revision' "$NDK_PATH/source.properties" | head -1 | sed 's/.*= *//' | tr -d '\n\r')
+            VER=$(grep -E '^Pkg\.Revision' "$NDK_PATH/source.properties" | head -1 | sed 's/.*= *//' | tr -d '' | xargs)
           fi
-          # fallback: parse path r27c → still need full revision from source.properties
           echo "NDK_PATH=$NDK_PATH"
           echo "NDK_VER=$VER"
           if [ -z "$VER" ] || [ -z "$NDK_PATH" ]; then
-            echo "NDK tidak terdeteksi — hapus ndkVersion + ndk.dir biar AGP yang atur"
+            echo "NDK tidak terdeteksi — hapus ndkVersion + ndk.dir"
             find . -maxdepth 6 \( -name 'build.gradle' -o -name 'build.gradle.kts' \) -print0 2>/dev/null | while IFS= read -r -d '' f; do
               sed -i -E '/ndkVersion/d' "$f" || true
             done
@@ -238,47 +237,12 @@ jobs:
             done
             exit 0
           fi
-
-          # 1) Hapus semua ndkVersion lama
           find . -maxdepth 6 \( -name 'build.gradle' -o -name 'build.gradle.kts' \) -print0 2>/dev/null | while IFS= read -r -d '' f; do
             sed -i -E '/ndkVersion/d' "$f" || true
           done
-
-          # 2) Suntik ndkVersion yang match ke android { } di app module (prioritas)
-          inject_ndk() {
-            local f="$1"
-            [ -f "$f" ] || return 0
-            if grep -q 'android[[:space:]]*{' "$f"; then
-              # sisipkan setelah baris android {
-              awk -v ver="$VER" '
-                BEGIN{done=0}
-                /android[ 	]*\{/ && !done {
-                  print
-                  print "    ndkVersion \"" ver "\""
-                  done=1
-                  next
-                }
-                {print}
-              ' "$f" > "$f.__ndk" && mv "$f.__ndk" "$f"
-              echo "Injected ndkVersion $VER into $f"
-            fi
-          }
-
-          # cari app/build.gradle*
-          for cand in \
-            app/build.gradle app/build.gradle.kts \
-            android/app/build.gradle android/app/build.gradle.kts \
-            build.gradle build.gradle.kts; do
-            [ -f "$cand" ] && inject_ndk "$cand"
-          done
-          # juga file lain yang punya externalNativeBuild
-          find . -maxdepth 6 \( -name 'build.gradle' -o -name 'build.gradle.kts' \) 2>/dev/null | while read -r f; do
-            if grep -q 'externalNativeBuild\|ndk\.' "$f" 2>/dev/null; then
-              inject_ndk "$f"
-            fi
-          done
-
-          # 3) local.properties → ndk.dir + sdk.dir
+          echo "$VER" > /tmp/ndkver.txt
+          echo 'CmltcG9ydCBwYXRobGliLCByZQp2ZXIgPSBwYXRobGliLlBhdGgoIi90bXAvbmRrdmVyLnR4dCIpLnJlYWRfdGV4dCgpLnN0cmlwKCkKaWYgbm90IHZlcjoKICAgIHJhaXNlIFN5c3RlbUV4aXQoMCkKY2FuZHMgPSBbCiAgICAiYXBwL2J1aWxkLmdyYWRsZSIsICJhcHAvYnVpbGQuZ3JhZGxlLmt0cyIsCiAgICAiYW5kcm9pZC9hcHAvYnVpbGQuZ3JhZGxlIiwgImFuZHJvaWQvYXBwL2J1aWxkLmdyYWRsZS5rdHMiLAogICAgImJ1aWxkLmdyYWRsZSIsICJidWlsZC5ncmFkbGUua3RzIiwKXQpleHRyYSA9IGxpc3QocGF0aGxpYi5QYXRoKCIuIikucmdsb2IoImJ1aWxkLmdyYWRsZSIpKSArIGxpc3QocGF0aGxpYi5QYXRoKCIuIikucmdsb2IoImJ1aWxkLmdyYWRsZS5rdHMiKSkKc2VlbiA9IHNldCgpCmZvciBwIGluIGNhbmRzICsgW3N0cih4KSBmb3IgeCBpbiBleHRyYV06CiAgICBpZiBwIGluIHNlZW46CiAgICAgICAgY29udGludWUKICAgIHNlZW4uYWRkKHApCiAgICBwYXRoID0gcGF0aGxpYi5QYXRoKHApCiAgICBpZiBub3QgcGF0aC5pc19maWxlKCkgb3IgcGF0aC5zdGF0KCkuc3Rfc2l6ZSA+IDJfMDAwXzAwMDoKICAgICAgICBjb250aW51ZQogICAgdGV4dCA9IHBhdGgucmVhZF90ZXh0KGVuY29kaW5nPSJ1dGYtOCIsIGVycm9ycz0iaWdub3JlIikKICAgIGlmICJhbmRyb2lkIiBub3QgaW4gdGV4dDoKICAgICAgICBjb250aW51ZQogICAgdGV4dDIgPSByZS5zdWIociIoP20pXlxzKm5ka1ZlcnNpb25ccyooPzo9KT9ccypbXCInXT9bXlwiJ1xuXSpbXCInXT9ccyokIiwgIiIsIHRleHQpCiAgICBpc19rdHMgPSBzdHIocGF0aCkuZW5kc3dpdGgoIi5rdHMiKQogICAgaWYgaXNfa3RzOgogICAgICAgIGxpbmUgPSBmJyAgICBuZGtWZXJzaW9uID0gInt2ZXJ9IicKICAgIGVsc2U6CiAgICAgICAgbGluZSA9IGYnICAgIG5ka1ZlcnNpb24gInt2ZXJ9IicKICAgIGRlZiByZXBsKG0pOgogICAgICAgIHJldHVybiBtLmdyb3VwKDApICsgIlxuIiArIGxpbmUKICAgIHRleHQzLCBuID0gcmUuc3VibihyImFuZHJvaWRccypceyIsIHJlcGwsIHRleHQyLCBjb3VudD0xKQogICAgaWYgbjoKICAgICAgICBwYXRoLndyaXRlX3RleHQodGV4dDMsIGVuY29kaW5nPSJ1dGYtOCIpCiAgICAgICAgcHJpbnQoIkluamVjdGVkIiwgbGluZS5zdHJpcCgpLCAiaW50byIsIHBhdGgpCg==' | base64 -d > /tmp/ndk_inject.py
+          python3 /tmp/ndk_inject.py
           SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
           for d in . android; do
             [ -d "$d" ] || continue
@@ -288,19 +252,16 @@ jobs:
             sed -i -E '/^sdk\.dir=/d' "$LP" || true
             echo "ndk.dir=$NDK_PATH" >> "$LP"
             [ -n "$SDK" ] && echo "sdk.dir=$SDK" >> "$LP"
-            echo "--- $LP ---"; cat "$LP"
+            echo "--- $LP ---"
+            cat "$LP"
           done
-
-          # 4) gradle.properties: matikan kotlin stats (IsolationException) + config cache
           for gp in gradle.properties android/gradle.properties; do
             touch "$gp" 2>/dev/null || continue
             grep -q 'kotlin.incremental' "$gp" 2>/dev/null || echo 'kotlin.incremental=false' >> "$gp"
             grep -q 'org.gradle.configuration-cache' "$gp" 2>/dev/null || echo 'org.gradle.configuration-cache=false' >> "$gp"
             grep -q 'kotlin.compiler.execution.strategy' "$gp" 2>/dev/null || echo 'kotlin.compiler.execution.strategy=in-process' >> "$gp"
-            # disable build reports / statistics that break isolation
             grep -q 'kotlin.build.report.enable' "$gp" 2>/dev/null || echo 'kotlin.build.report.enable=false' >> "$gp"
           done
-
           echo "=== ndkVersion after patch ==="
           grep -RIn 'ndkVersion' --include='*.gradle' --include='*.kts' . 2>/dev/null | head -20 || true
 
