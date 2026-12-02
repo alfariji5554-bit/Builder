@@ -66,6 +66,13 @@ jobs:
           echo "PROJECT_DIR=${PROJECT_DIR}" >> "$GITHUB_ENV"
           echo "Extracted to: ${PROJECT_DIR}"
           ls -la project_raw | head -20
+          # Pastikan semua file/folder readable (hindari Permission denied di asset Flutter)
+          chmod -R u+rwX,go+rX project_raw 2>/dev/null || true
+          find project_raw -type d -exec chmod 755 {} + 2>/dev/null || true
+          find project_raw -type f -exec chmod 644 {} + 2>/dev/null || true
+          # file executable yang perlu tetap executable
+          find project_raw -name gradlew -exec chmod 755 {} + 2>/dev/null || true
+          find project_raw -name '*.sh' -exec chmod 755 {} + 2>/dev/null || true
 
       - name: Detect project type
         run: |
@@ -223,7 +230,7 @@ jobs:
           NDK_PATH="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}"
           VER=""
           if [ -n "$NDK_PATH" ] && [ -f "$NDK_PATH/source.properties" ]; then
-            VER=$(grep -E '^Pkg\.Revision' "$NDK_PATH/source.properties" | head -1 | sed 's/.*= *//' | tr -d '' | xargs)
+            VER=$(grep -E '^Pkg\.Revision' "$NDK_PATH/source.properties" | head -1 | sed 's/.*= *//' | tr -d '\015' | xargs)
           fi
           echo "NDK_PATH=$NDK_PATH"
           echo "NDK_VER=$VER"
@@ -283,6 +290,28 @@ jobs:
           elif [ "$TYPE" = "react-native" ] && [ -f package.json ]; then
             npm install --legacy-peer-deps || yarn install || true
           fi
+
+      - name: Fix project file permissions
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          set +e
+          echo "Fixing permissions under $(pwd)"
+          chmod -R u+rwX,go+rX . 2>/dev/null || true
+          find . -type d -exec chmod 755 {} + 2>/dev/null || true
+          find . -type f -exec chmod 644 {} + 2>/dev/null || true
+          find . -name gradlew -exec chmod 755 {} + 2>/dev/null || true
+          find . -name '*.sh' -exec chmod 755 {} + 2>/dev/null || true
+          # assets harus readable
+          if [ -d assets ]; then
+            find assets -type f -exec chmod 644 {} + 2>/dev/null || true
+            find assets -type d -exec chmod 755 {} + 2>/dev/null || true
+            ls -la assets 2>/dev/null | head -20 || true
+            find assets -type f | head -30 || true
+          fi
+          # pastikan build dir writable jika sudah ada
+          chmod -R u+rwX build 2>/dev/null || true
+          chmod -R u+rwX android/app/build 2>/dev/null || true
+          echo "Permissions fixed"
 
       - name: Build APK (Fast)
         working-directory: ${{ env.PROJECT_DIR }}
