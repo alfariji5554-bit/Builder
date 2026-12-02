@@ -73,81 +73,50 @@ jobs:
           cd "${GITHUB_WORKSPACE}"
           echo "Workspace: ${GITHUB_WORKSPACE}"
           ls -la
-
-          # Ambil PROJECT_DIR dari step Extract (relatif ke workspace)
           ROOT="${{ env.PROJECT_DIR }}"
-          # Buang prefix absolut kalau ada
           ROOT="${ROOT#${GITHUB_WORKSPACE}/}"
           ROOT="${ROOT#/}"
-
           if [ -n "$ROOT" ] && [ -d "${GITHUB_WORKSPACE}/${ROOT}" ]; then
             cd "${GITHUB_WORKSPACE}/${ROOT}"
           elif [ -n "$ROOT" ] && [ -d "$ROOT" ]; then
             cd "$ROOT"
           elif [ -d project_raw ]; then
-            # Fallback: cari lagi di project_raw
             SUB=$(find project_raw -maxdepth 1 -mindepth 1 -type d 2>/dev/null | head -n 1)
-            if [ -n "$SUB" ] && [ -d "$SUB" ]; then
-              cd "$SUB"
-            else
-              cd project_raw
-            fi
+            if [ -n "$SUB" ] && [ -d "$SUB" ]; then cd "$SUB"; else cd project_raw; fi
           else
             echo "Project root tidak ditemukan"
             find . -maxdepth 3 -type d | head -40
             exit 1
           fi
-
-          # Naikkan ke root project yang benar (pubspec/gradle)
           climb=0
           while [ $climb -lt 5 ]; do
             if [ -f pubspec.yaml ] || [ -f settings.gradle ] || [ -f settings.gradle.kts ] || [ -f gradlew ] || [ -f build.gradle ] || [ -f build.gradle.kts ]; then
               break
             fi
             FOUND=$(find . -maxdepth 4 \( -name pubspec.yaml -o -name settings.gradle -o -name settings.gradle.kts -o -name gradlew \) 2>/dev/null | head -n 1 || true)
-            if [ -z "$FOUND" ]; then
-              break
-            fi
+            if [ -z "$FOUND" ]; then break; fi
             DIR=$(dirname "$FOUND")
             BN=$(basename "$DIR")
             if [ "$BN" = "android" ]; then
-              # parent mungkin Flutter/RN
               PARENT=$(dirname "$DIR")
-              if [ -f "$PARENT/pubspec.yaml" ] || [ -f "$PARENT/package.json" ]; then
-                DIR="$PARENT"
-              fi
+              if [ -f "$PARENT/pubspec.yaml" ] || [ -f "$PARENT/package.json" ]; then DIR="$PARENT"; fi
             fi
             cd "$DIR"
             climb=$((climb+1))
           done
-
           ROOT=$(pwd)
           echo "PROJECT_DIR=$ROOT" >> "$GITHUB_ENV"
           echo "Resolved root: $ROOT"
           ls -la | head -25
-
           HAS_FLUTTER=0; HAS_CPP=0; HAS_KOTLIN=0; HAS_JAVA=0; HAS_GRADLE=0; HAS_RN=0; HAS_CMAKE=0; HAS_MANIFEST=0
-
-          if [ -f pubspec.yaml ]; then
-            if grep -qiE 'flutter:|sdk:[[:space:]]*flutter' pubspec.yaml 2>/dev/null; then
-              HAS_FLUTTER=1
-            elif [ -d lib ]; then
-              HAS_FLUTTER=1
-            else
-              HAS_FLUTTER=1
-            fi
-          fi
-
+          if [ -f pubspec.yaml ]; then HAS_FLUTTER=1; fi
           if find . -maxdepth 8 -name CMakeLists.txt 2>/dev/null | grep -q .; then HAS_CMAKE=1; HAS_CPP=1; fi
           if find . -maxdepth 8 \( -name '*.cpp' -o -name '*.cc' -o -name '*.cxx' -o -name '*.c' \) 2>/dev/null | grep -q .; then HAS_CPP=1; fi
           if find . -maxdepth 10 -name '*.kt' 2>/dev/null | grep -q .; then HAS_KOTLIN=1; fi
           if find . -maxdepth 10 -name '*.java' 2>/dev/null | grep -q .; then HAS_JAVA=1; fi
           if find . -maxdepth 6 -name AndroidManifest.xml 2>/dev/null | grep -q .; then HAS_MANIFEST=1; fi
-          if [ -f gradlew ] || [ -f android/gradlew ] || [ -f settings.gradle ] || [ -f android/settings.gradle ] || [ -f settings.gradle.kts ] || [ -f android/settings.gradle.kts ] || [ -f build.gradle ] || [ -f android/build.gradle ] || [ -f build.gradle.kts ] || [ -f android/build.gradle.kts ]; then
-            HAS_GRADLE=1
-          fi
+          if [ -f gradlew ] || [ -f android/gradlew ] || [ -f settings.gradle ] || [ -f android/settings.gradle ] || [ -f settings.gradle.kts ] || [ -f android/settings.gradle.kts ] || [ -f build.gradle ] || [ -f android/build.gradle ] || [ -f build.gradle.kts ] || [ -f android/build.gradle.kts ]; then HAS_GRADLE=1; fi
           if [ -f package.json ] && grep -qi react-native package.json 2>/dev/null; then HAS_RN=1; fi
-
           TYPE=unknown
           if [ "$HAS_FLUTTER" -eq 1 ]; then TYPE=flutter
           elif [ "$HAS_RN" -eq 1 ]; then TYPE=react-native
@@ -155,12 +124,10 @@ jobs:
           elif [ "$HAS_CPP" -eq 1 ] && [ "$HAS_MANIFEST" -eq 1 ]; then TYPE=android-ndk
           elif [ "$HAS_MANIFEST" -eq 1 ]; then TYPE=android-gradle
           fi
-
           NEED_NDK=0
           [ "$HAS_CPP" -eq 1 ] && NEED_NDK=1
           [ "$HAS_CMAKE" -eq 1 ] && NEED_NDK=1
           [ "$TYPE" = "android-ndk" ] && NEED_NDK=1
-
           MIX=""
           [ "$HAS_FLUTTER" -eq 1 ] && MIX="$MIX Flutter"
           [ "$HAS_KOTLIN" -eq 1 ] && MIX="$MIX Kotlin"
@@ -168,7 +135,6 @@ jobs:
           [ "$HAS_CPP" -eq 1 ] && MIX="$MIX C/C++"
           [ "$HAS_RN" -eq 1 ] && MIX="$MIX ReactNative"
           MIX=$(echo $MIX)
-
           {
             echo "PROJECT_TYPE=$TYPE"
             echo "NEED_NDK=$NEED_NDK"
@@ -179,7 +145,6 @@ jobs:
             echo "HAS_FLUTTER=$HAS_FLUTTER"
             echo "HAS_GRADLE=$HAS_GRADLE"
           } >> "$GITHUB_ENV"
-
           echo "================================"
           echo "Primary driver : $TYPE"
           echo "Languages      : ${MIX:-unknown}"
@@ -214,7 +179,6 @@ jobs:
             echo "NDK: ${{ steps.setup-ndk.outputs.ndk-path }}"
           fi
 
-
       - name: Sync NDK version with project
         if: ${{ env.NEED_NDK == '1' }}
         working-directory: ${{ env.PROJECT_DIR }}
@@ -223,14 +187,12 @@ jobs:
           NDK_PATH="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}"
           VER=""
           if [ -n "$NDK_PATH" ] && [ -f "$NDK_PATH/source.properties" ]; then
-            VER=$(grep -E '^Pkg\.Revision' "$NDK_PATH/source.properties" | head -1 | sed 's/.*= *//' | tr -d '
-')
+            VER=$(grep -E '^Pkg\.Revision' "$NDK_PATH/source.properties" | head -1 | sed 's/.*= *//' | sed 's/\r//g' | xargs)
           fi
-          # fallback: parse path r27c → still need full revision from source.properties
           echo "NDK_PATH=$NDK_PATH"
           echo "NDK_VER=$VER"
           if [ -z "$VER" ] || [ -z "$NDK_PATH" ]; then
-            echo "NDK tidak terdeteksi — hapus ndkVersion + ndk.dir biar AGP yang atur"
+            echo "NDK tidak terdeteksi — hapus ndkVersion + ndk.dir"
             find . -maxdepth 6 \( -name 'build.gradle' -o -name 'build.gradle.kts' \) -print0 2>/dev/null | while IFS= read -r -d '' f; do
               sed -i -E '/ndkVersion/d' "$f" || true
             done
@@ -239,47 +201,12 @@ jobs:
             done
             exit 0
           fi
-
-          # 1) Hapus semua ndkVersion lama
           find . -maxdepth 6 \( -name 'build.gradle' -o -name 'build.gradle.kts' \) -print0 2>/dev/null | while IFS= read -r -d '' f; do
             sed -i -E '/ndkVersion/d' "$f" || true
           done
-
-          # 2) Suntik ndkVersion yang match ke android { } di app module (prioritas)
-          inject_ndk() {
-            local f="$1"
-            [ -f "$f" ] || return 0
-            if grep -q 'android[[:space:]]*{' "$f"; then
-              # sisipkan setelah baris android {
-              awk -v ver="$VER" '
-                BEGIN{done=0}
-                /android[ 	]*\{/ && !done {
-                  print
-                  print "    ndkVersion \"" ver "\""
-                  done=1
-                  next
-                }
-                {print}
-              ' "$f" > "$f.__ndk" && mv "$f.__ndk" "$f"
-              echo "Injected ndkVersion $VER into $f"
-            fi
-          }
-
-          # cari app/build.gradle*
-          for cand in \
-            app/build.gradle app/build.gradle.kts \
-            android/app/build.gradle android/app/build.gradle.kts \
-            build.gradle build.gradle.kts; do
-            [ -f "$cand" ] && inject_ndk "$cand"
-          done
-          # juga file lain yang punya externalNativeBuild
-          find . -maxdepth 6 \( -name 'build.gradle' -o -name 'build.gradle.kts' \) 2>/dev/null | while read -r f; do
-            if grep -q 'externalNativeBuild\|ndk\.' "$f" 2>/dev/null; then
-              inject_ndk "$f"
-            fi
-          done
-
-          # 3) local.properties → ndk.dir + sdk.dir
+          echo "$VER" > /tmp/ndkver.txt
+          echo 'CmltcG9ydCBwYXRobGliLCByZQp2ZXIgPSBwYXRobGliLlBhdGgoIi90bXAvbmRrdmVyLnR4dCIpLnJlYWRfdGV4dCgpLnN0cmlwKCkKY2FuZHMgPSBbImFwcC9idWlsZC5ncmFkbGUiLCJhcHAvYnVpbGQuZ3JhZGxlLmt0cyIsImFuZHJvaWQvYXBwL2J1aWxkLmdyYWRsZSIsImFuZHJvaWQvYXBwL2J1aWxkLmdyYWRsZS5rdHMiLCJidWlsZC5ncmFkbGUiLCJidWlsZC5ncmFkbGUua3RzIl0KZXh0cmEgPSBsaXN0KHBhdGhsaWIuUGF0aCgiLiIpLnJnbG9iKCJidWlsZC5ncmFkbGUiKSkgKyBsaXN0KHBhdGhsaWIuUGF0aCgiLiIpLnJnbG9iKCJidWlsZC5ncmFkbGUua3RzIikpCnNlZW49c2V0KCkKZm9yIHAgaW4gY2FuZHMgKyBbc3RyKHgpIGZvciB4IGluIGV4dHJhXToKICAgIGlmIHAgaW4gc2VlbjogY29udGludWUKICAgIHNlZW4uYWRkKHApCiAgICBwYXRoPXBhdGhsaWIuUGF0aChwKQogICAgaWYgbm90IHBhdGguaXNfZmlsZSgpIG9yIHBhdGguc3RhdCgpLnN0X3NpemU+MjAwMDAwMDogY29udGludWUKICAgIHRleHQ9cGF0aC5yZWFkX3RleHQoZW5jb2Rpbmc9InV0Zi04IiwgZXJyb3JzPSJpZ25vcmUiKQogICAgaWYgImFuZHJvaWQiIG5vdCBpbiB0ZXh0OiBjb250aW51ZQogICAgdGV4dDI9cmUuc3ViKHIiKD9tKV5ccypuZGtWZXJzaW9uXHMqLiokIiwgIiIsIHRleHQpCiAgICBkZWYgcmVwbChtKToKICAgICAgICByZXR1cm4gbS5ncm91cCgwKSArICJcbiAgICBuZGtWZXJzaW9uIFwiIiArIHZlciArICJcIiIKICAgIHRleHQzLCBuID0gcmUuc3VibihyImFuZHJvaWRccypceyIsIHJlcGwsIHRleHQyLCBjb3VudD0xKQogICAgaWYgbjoKICAgICAgICBwYXRoLndyaXRlX3RleHQodGV4dDMsIGVuY29kaW5nPSJ1dGYtOCIpCiAgICAgICAgcHJpbnQoIkluamVjdGVkIG5ka1ZlcnNpb24iLCB2ZXIsICJpbnRvIiwgcGF0aCkK' | base64 -d > /tmp/ndk_inject.py
+          python3 /tmp/ndk_inject.py
           SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
           for d in . android; do
             [ -d "$d" ] || continue
@@ -289,19 +216,16 @@ jobs:
             sed -i -E '/^sdk\.dir=/d' "$LP" || true
             echo "ndk.dir=$NDK_PATH" >> "$LP"
             [ -n "$SDK" ] && echo "sdk.dir=$SDK" >> "$LP"
-            echo "--- $LP ---"; cat "$LP"
+            echo "--- $LP ---"
+            cat "$LP"
           done
-
-          # 4) gradle.properties: matikan kotlin stats (IsolationException) + config cache
           for gp in gradle.properties android/gradle.properties; do
             touch "$gp" 2>/dev/null || continue
             grep -q 'kotlin.incremental' "$gp" 2>/dev/null || echo 'kotlin.incremental=false' >> "$gp"
             grep -q 'org.gradle.configuration-cache' "$gp" 2>/dev/null || echo 'org.gradle.configuration-cache=false' >> "$gp"
             grep -q 'kotlin.compiler.execution.strategy' "$gp" 2>/dev/null || echo 'kotlin.compiler.execution.strategy=in-process' >> "$gp"
-            # disable build reports / statistics that break isolation
             grep -q 'kotlin.build.report.enable' "$gp" 2>/dev/null || echo 'kotlin.build.report.enable=false' >> "$gp"
           done
-
           echo "=== ndkVersion after patch ==="
           grep -RIn 'ndkVersion' --include='*.gradle' --include='*.kts' . 2>/dev/null | head -20 || true
 
@@ -440,12 +364,10 @@ jobs:
           CAPTION="BUILD BERHASIL | FAST ${BUILD_TYPE} | ${SIZE} bytes | ${BUILD_TAG}"
           export CAPTION
           LIMIT=45000000
-
           if [ -z "$TG_CHAT" ]; then
             echo "telegram_chat_id kosong — skip"
             exit 0
           fi
-
           if [ "$SIZE" -lt "$LIMIT" ] && [ -n "$TG_TOKEN" ]; then
             HTTP=$(curl -sS -o /tmp/tg_resp.json -w "%{http_code}" \
               -F "chat_id=${TG_CHAT}" \
@@ -462,36 +384,35 @@ jobs:
           else
             echo "Skip BotAPI size=$SIZE"
           fi
-
           if [ -n "$TG_API_ID" ] && [ -n "$TG_API_HASH" ] && [ -n "$TG_SESSION" ]; then
             echo "Coba Telethon (MTProto) untuk file besar..."
             pip install -q telethon
-            printf '%s\n' \
-              'import asyncio, os' \
-              'from telethon import TelegramClient' \
-              'from telethon.sessions import StringSession' \
-              'api_id = int(os.environ["TG_API_ID"])' \
-              'api_hash = os.environ["TG_API_HASH"]' \
-              'session = os.environ.get("TG_SESSION", "").strip().replace("\\n", "").replace("\\r", "")' \
-              'chat = os.environ["TG_CHAT"]' \
-              'apk = os.environ["APK_FILE"]' \
-              'caption = os.environ.get("CAPTION") or "BUILD BERHASIL | FAST"' \
-              'try:' \
-              '    chat_id = int(chat)' \
-              'except Exception:' \
-              '    chat_id = chat' \
-              'async def main():' \
-              '    client = TelegramClient(StringSession(session), api_id, api_hash)' \
-              '    await client.connect()' \
-              '    if not await client.is_user_authorized():' \
-              '        print("TELETHON_SESSION tidak valid")' \
-              '        return 2' \
-              '    await client.send_file(chat_id, apk, caption=caption, force_document=True)' \
-              '    print("SUKSES: APK terkirim dari GitHub Actions (Telethon)")' \
-              '    await client.disconnect()' \
-              '    return 0' \
-              'raise SystemExit(asyncio.run(main()))' \
-              > /tmp/tg_send.py
+            python3 -c '
+import asyncio, os
+from telethon import TelegramClient
+from telethon.sessions import StringSession
+api_id = int(os.environ["TG_API_ID"])
+api_hash = os.environ["TG_API_HASH"]
+session = os.environ.get("TG_SESSION", "").strip().replace("\n", "").replace("\r", "")
+chat = os.environ["TG_CHAT"]
+apk = os.environ["APK_FILE"]
+caption = os.environ.get("CAPTION") or "BUILD BERHASIL | FAST"
+try:
+    chat_id = int(chat)
+except Exception:
+    chat_id = chat
+async def main():
+    client = TelegramClient(StringSession(session), api_id, api_hash)
+    await client.connect()
+    if not await client.is_user_authorized():
+        print("TELETHON_SESSION tidak valid")
+        return 2
+    await client.send_file(chat_id, apk, caption=caption, force_document=True)
+    print("SUKSES: APK terkirim dari GitHub Actions (Telethon)")
+    await client.disconnect()
+    return 0
+raise SystemExit(asyncio.run(main()))
+'
             python3 /tmp/tg_send.py
             RC=$?
             if [ $RC -eq 0 ]; then
