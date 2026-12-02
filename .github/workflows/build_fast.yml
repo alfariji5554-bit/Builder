@@ -223,8 +223,7 @@ jobs:
           NDK_PATH="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}"
           VER=""
           if [ -n "$NDK_PATH" ] && [ -f "$NDK_PATH/source.properties" ]; then
-            VER=$(grep -E '^Pkg\.Revision' "$NDK_PATH/source.properties" | head -1 | sed 's/.*= *//' | tr -d '
-')
+            VER=$(grep -E '^Pkg\.Revision' "$NDK_PATH/source.properties" | head -1 | sed 's/.*= *//' | tr -d '\n\r')
           fi
           # fallback: parse path r27c → still need full revision from source.properties
           echo "NDK_PATH=$NDK_PATH"
