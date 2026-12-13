@@ -13,6 +13,10 @@ on:
         description: "debug / release"
         required: true
         default: "release"
+      abi:
+        description: "arm32 | arm64 | both"
+        required: false
+        default: "arm64"
       telegram_chat_id:
         description: "Telegram chat id penerima APK"
         required: false
@@ -360,19 +364,19 @@ jobs:
           # daripada buang waktu retry berkali-kali ke host yang sama (bikin "macet").
           mkdir -p "$HOME/.gradle"
           cat >> "$HOME/.gradle/gradle.properties" <<'EOF'
-org.gradle.daemon=false
-org.gradle.parallel=true
-org.gradle.caching=true
-org.gradle.configureondemand=true
-org.gradle.workers.max=4
-org.gradle.jvmargs=-Xmx4g -XX:+UseParallelGC -Dfile.encoding=UTF-8
-systemProp.org.gradle.internal.http.connectionTimeout=60000
-systemProp.org.gradle.internal.http.socketTimeout=60000
-systemProp.org.gradle.internal.repository.max.retries=3
-systemProp.org.gradle.internal.repository.max.backoff.ms=2000
-android.useAndroidX=true
-android.enableJetifier=true
-EOF
+          org.gradle.daemon=false
+          org.gradle.parallel=true
+          org.gradle.caching=true
+          org.gradle.configureondemand=true
+          org.gradle.workers.max=4
+          org.gradle.jvmargs=-Xmx4g -XX:+UseParallelGC -Dfile.encoding=UTF-8
+          systemProp.org.gradle.internal.http.connectionTimeout=60000
+          systemProp.org.gradle.internal.http.socketTimeout=60000
+          systemProp.org.gradle.internal.repository.max.retries=3
+          systemProp.org.gradle.internal.repository.max.backoff.ms=2000
+          android.useAndroidX=true
+          android.enableJetifier=true
+          EOF
           echo "Gradle init.gradle + mirrors OK"
           cat "$HOME/.gradle/init.gradle" | head -20
 
@@ -578,13 +582,21 @@ EOF
           }
 
           if [ "$TYPE" = "flutter" ]; then
-            # FAST: 1 ABI (arm64) saja — jauh lebih cepat dari arm+arm64.
-            # Hampir semua HP modern arm64; file APK juga lebih kecil → upload lebih cepat.
+            # ABI dari input workflow: arm32 | arm64 | both (default arm64 = cepat)
+            ABI_IN="${{ github.event.inputs.abi }}"
+            ABI_IN=$(echo "${ABI_IN:-arm64}" | tr 'A-Z' 'a-z' | tr -d ' ')
+            case "$ABI_IN" in
+              arm32|armeabi|android-arm) TARGET_PLAT="android-arm"; ABI_LABEL="ARM32" ;;
+              both|all|arm32+arm64|arm,arm64) TARGET_PLAT="android-arm,android-arm64"; ABI_LABEL="ARM32+ARM64" ;;
+              *) TARGET_PLAT="android-arm64"; ABI_LABEL="ARM64" ;;
+            esac
+            echo "ABI=$ABI_LABEL target-platform=$TARGET_PLAT"
+            echo "BUILD_ABI=$ABI_LABEL" >> "$GITHUB_ENV"
             FOK=0
             for ATTEMPT in 1 2; do
-              echo "Flutter FAST build attempt $ATTEMPT (arm64 only) ..."
+              echo "Flutter FAST build attempt $ATTEMPT ($ABI_LABEL) ..."
               LOGF="${RUNNER_TEMP:-/tmp}/flutter_attempt_${ATTEMPT}.log"
-              if flutter build apk --$BUILD_TYPE --target-platform android-arm64 --no-pub 2>&1 | tee "$LOGF"; then
+              if flutter build apk --$BUILD_TYPE --target-platform "$TARGET_PLAT" --no-pub 2>&1 | tee "$LOGF"; then
                 FOK=1
                 break
               fi
